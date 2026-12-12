@@ -163,18 +163,19 @@ class SupabaseAlertsRepository:
     def upsert_city_state(self, row: dict) -> None:
         self.client.table("alert_city_state").upsert(row, on_conflict="city_id").execute()
 
-    def get_pending_confirmations(self, created_after: datetime) -> list[dict]:
-        return (
+    def get_pending_confirmations(self, created_after: datetime, only_emails: set[str] | None = None) -> list[dict]:
+        query = (
             self.client.table("alert_subscriptions")
             .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
             .eq("status", "pending")
             .is_("confirmation_sent_at", "null")
             .gte("created_at", created_after.isoformat())
-            .limit(100)
-            .execute()
-            .data
-            or []
         )
+        if only_emails is not None:
+            # Con lista de prueba, filtra antes del límite para que los correos
+            # omitidos no tapen la cola (los correos se guardan en minúsculas).
+            query = query.in_("email", sorted(only_emails))
+        return query.order("created_at").limit(100).execute().data or []
 
     def mark_confirmation_sent(self, subscription_id: str, now: datetime) -> None:
         self.client.table("alert_subscriptions").update(
@@ -199,7 +200,8 @@ class SupabaseAlertsRepository:
 def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
     counts = {"sent": 0, "dry_run": 0, "skipped_not_allowlisted": 0, "failed": 0}
     created_after = now - timedelta(days=settings.pending_expiry_days)
-    for sub in repo.get_pending_confirmations(created_after):
+    only_emails = mailer.allowlist if mailer.mode == "resend" and not mailer.allow_all else None
+    for sub in repo.get_pending_confirmations(created_after, only_emails):
         city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
         result = mailer.send(build_confirmation_email(sub, city_name, site_url))
         counts[result.status] += 1

@@ -43,8 +43,11 @@ class FakeRepo:
         self.upserts.append(row)
         self.states[row["city_id"]] = {**self.states.get(row["city_id"], {}), **row}
 
-    def get_pending_confirmations(self, created_after):
-        return self.pending
+    def get_pending_confirmations(self, created_after, only_emails=None):
+        self.pending_filter = only_emails
+        if only_emails is None:
+            return self.pending
+        return [p for p in self.pending if p["email"] in only_emails]
 
     def mark_confirmation_sent(self, subscription_id, now):
         self.marked.append(subscription_id)
@@ -198,3 +201,20 @@ def test_failed_or_skipped_deliveries_do_not_consume_cooldown():
     assert "last_alert_at" not in repo.states[9]
     run_alerts(repo, RecordingMailer(status="skipped_not_allowlisted"), now=NOW)
     assert "last_alert_at" not in repo.states[9]
+
+
+def test_allowlist_filters_confirmation_queue_before_the_batch_limit():
+    pending = [
+        {"id": f"x{i}", "email": f"user{i}@example.com", "city_id": 9, "confirm_token": "c",
+         "unsubscribe_token": "u", "cities": {"name": "Monterrey"}}
+        for i in range(150)
+    ] + [{"id": "el", "email": "el@example.com", "city_id": 9, "confirm_token": "c-el",
+          "unsubscribe_token": "u-el", "cities": {"name": "Monterrey"}}]
+    repo = FakeRepo([], pending=pending)
+    mailer = RecordingMailer()
+    mailer.allow_all = False
+    mailer.allowlist = {"el@example.com"}
+    run_alerts(repo, mailer, now=NOW)
+    assert repo.pending_filter == {"el@example.com"}
+    assert [m.to for m in mailer.sent] == ["el@example.com"]
+    assert repo.marked == ["el"]

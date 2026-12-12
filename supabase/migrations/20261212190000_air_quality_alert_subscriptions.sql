@@ -116,7 +116,11 @@ as $function$
 declare
   v_email text := lower(btrim(coalesce(p_email, '')));
   v_recent integer;
+  v_expiry integer;
 begin
+  select coalesce(st.pending_expiry_days, 7) into v_expiry from public.alert_settings st where st.id;
+  v_expiry := coalesce(v_expiry, 7);
+
   if coalesce(p_consent, false) is not true then
     return jsonb_build_object('ok', false, 'reason', 'consent_required');
   end if;
@@ -156,7 +160,10 @@ begin
         confirmed_at = null,
         unsubscribed_at = null,
         updated_at = now()
-    where s.status = 'unsubscribed';
+    -- Renueva bajas y pendientes caducados; una suscripción activa o pendiente
+    -- vigente no cambia (la respuesta es la misma para no revelar nada).
+    where s.status = 'unsubscribed'
+       or (s.status = 'pending' and s.created_at <= now() - make_interval(days => v_expiry));
 
   return jsonb_build_object('ok', true, 'status', 'check_email');
 end;
