@@ -1,0 +1,34 @@
+# Alertas de calidad del aire por correo (#61)
+
+Estado: **código listo, apagado**. La migración no está aplicada y no se envían correos reales.
+
+## Piezas
+
+| Pieza | Dónde | Estado |
+|---|---|---|
+| Tablas y RPC públicas | `supabase/migrations/20261212190000_air_quality_alert_subscriptions.sql` | Sin aplicar |
+| Job | `alerts_job.py` + `alert_mailer.py`, paso del workflow después de `main.py` | Apagado (`vars.ALERTS_JOB_ENABLED`) |
+| Formulario, confirmación y baja | elelier/monterrey-respira (bandera `VITE_ALERTS_SUBSCRIBE_ENABLED`) | Apagado |
+
+## Reglas del job
+
+- Alerta cuando la **última lectura** de una ciudad supera el umbral (`alert_settings.default_threshold_aqi`, 100 por defecto, con override en `alert_city_state.threshold_aqi`).
+- Solo se usan lecturas de menos de `max_reading_age_minutes` (180). Una lectura vieja nunca dispara alerta.
+- No se repite la alerta de la misma ciudad durante `cooldown_hours` (12) ni dos veces para la misma lectura.
+- Corre cada vez que corre la ingesta (~3 h). La alerta puede llegar horas después de la medición; el correo lo dice.
+
+## Correo
+
+- `ALERTS_MAIL_MODE=dry_run` (default): solo escribe en el log, sin enviar nada.
+- `ALERTS_MAIL_MODE=resend` necesita `RESEND_API_KEY` (secret), `ALERTS_MAIL_FROM` (var) y **`ALERTS_EMAIL_ALLOWLIST`** (secret, por ejemplo solo el correo de EL). Sin la lista no arranca, salvo `ALERTS_ALLOW_ALL_RECIPIENTS=true`, que solo se enciende con OK de EL.
+- Cada correo lleva un enlace de baja en un clic y la cabecera `List-Unsubscribe`.
+
+## Encender en pruebas (con OK de EL)
+
+1. Aplicar la migración en Supabase.
+2. En el repo, crear `ALERTS_JOB_ENABLED=true`. El job corre en `dry_run` y se revisa el log.
+3. Para pruebas reales, crear `ALERTS_MAIL_MODE=resend`, `ALERTS_MAIL_FROM` y los secrets `RESEND_API_KEY` y `ALERTS_EMAIL_ALLOWLIST=<correo de EL>`.
+
+## Rollback
+
+Borrar `ALERTS_JOB_ENABLED`. El bloque de rollback de la migración está en su encabezado.

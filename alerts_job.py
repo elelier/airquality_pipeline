@@ -1,0 +1,292 @@
+"""Job de alertas de calidad del aire por correo (elelier/monterrey-respira#61).
+
+Corre después de la ingesta (mismo workflow, cada ~3 h) y:
+1. Envía el correo de confirmación (doble opt-in) a suscripciones pendientes.
+2. Revisa la última lectura de cada ciudad (RPC get_latest_air_quality_per_city)
+   y manda alerta a los suscriptores activos cuando el AQI supera el umbral,
+   sin repetir dentro del cooldown.
+
+Por defecto no envía correos reales (ALERTS_MAIL_MODE=dry_run). Ver alert_mailer.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import argparse
+import html
+import logging
+import os
+import sys
+from zoneinfo import ZoneInfo
+
+from alert_mailer import EmailMessage, Mailer, build_mailer_from_env
+
+MONTERREY_TZ = ZoneInfo("America/Monterrey")
+DEFAULT_SITE_URL = "https://mtyrespira.elelier.com"
+MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
+
+
+@dataclass(frozen=True)
+class AlertSettings:
+    default_threshold_aqi: int = 100
+    cooldown_hours: int = 12
+    max_reading_age_minutes: int = 180
+    pending_expiry_days: int = 7
+
+
+def parse_ts(value) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    text = str(value).replace("Z", "+00:00")
+    parsed = datetime.fromisoformat(text)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def aqi_category(aqi: int) -> str:
+    if aqi <= 50:
+        return "Buena"
+    if aqi <= 100:
+        return "Moderada"
+    if aqi <= 150:
+        return "Dañina para grupos sensibles"
+    if aqi <= 200:
+        return "Dañina"
+    if aqi <= 300:
+        return "Muy dañina"
+    return "Peligrosa"
+
+
+def evaluate_city(reading: dict, state: dict | None, settings: AlertSettings, now: datetime) -> tuple[bool, str]:
+    """Decide si una ciudad debe disparar alerta. Devuelve (alertar, motivo)."""
+    aqi = reading.get("aqi_us")
+    reading_ts = parse_ts(reading.get("reading_timestamp"))
+    state = state or {}
+    threshold = state.get("threshold_aqi") or settings.default_threshold_aqi
+
+    if aqi is None or reading_ts is None:
+        return False, "no_reading"
+    if now - reading_ts > timedelta(minutes=settings.max_reading_age_minutes):
+        return False, "stale_reading"
+    if aqi <= threshold:
+        return False, "below_threshold"
+    if parse_ts(state.get("last_alert_reading_timestamp")) == reading_ts:
+        return False, "already_alerted_reading"
+    last_alert_at = parse_ts(state.get("last_alert_at"))
+    if last_alert_at and now - last_alert_at < timedelta(hours=settings.cooldown_hours):
+        return False, "cooldown"
+    return True, "above_threshold"
+
+
+def format_local_time(ts: datetime) -> str:
+    local = ts.astimezone(MONTERREY_TZ)
+    return local.strftime("%d/%m/%Y %I:%M %p").lower().replace("am", "a. m.").replace("pm", "p. m.")
+
+
+def build_confirmation_email(subscription: dict, city_name: str, site_url: str) -> EmailMessage:
+    confirm_url = f"{site_url}/alertas/confirmar?token={subscription['confirm_token']}"
+    unsubscribe_url = f"{site_url}/alertas/baja?token={subscription['unsubscribe_token']}"
+    subject = f"Confirma tus alertas de calidad del aire · {city_name}"
+    text = (
+        f"Hola. Pediste recibir alertas cuando el aire en {city_name} empeore.\n\n"
+        f"Para activarlas, confirma aquí: {confirm_url}\n\n"
+        "Si no fuiste tú, ignora este correo y no te volveremos a escribir.\n"
+        f"Darte de baja: {unsubscribe_url}\n\n"
+        "MonterreyRespira · Lecturas disponibles de calidad del aire. No es un servicio de emergencias."
+    )
+    body = (
+        f"<p>Hola. Pediste recibir alertas cuando el aire en <strong>{html.escape(city_name)}</strong> empeore.</p>"
+        f'<p><a href="{html.escape(confirm_url)}">Confirmar mis alertas</a></p>'
+        "<p>Si no fuiste tú, ignora este correo y no te volveremos a escribir.</p>"
+        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja</a> · '
+        "MonterreyRespira · Lecturas disponibles de calidad del aire. No es un servicio de emergencias.</p>"
+    )
+    return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
+
+
+def build_alert_email(subscription: dict, reading: dict, site_url: str) -> EmailMessage:
+    city = reading["city_name"]
+    aqi = int(reading["aqi_us"])
+    category = aqi_category(aqi)
+    when = format_local_time(parse_ts(reading["reading_timestamp"]))
+    unsubscribe_url = f"{site_url}/alertas/baja?token={subscription['unsubscribe_token']}"
+    subject = f"Aire {category.lower()} en {city}: AQI {aqi}"
+    text = (
+        f"La lectura disponible para {city} marca AQI {aqi} ({category}), medida el {when} (hora de Monterrey).\n\n"
+        "Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
+        "reduce la actividad intensa al aire libre.\n\n"
+        f"Ver detalle y recomendaciones: {site_url}/\n"
+        "Fuente oficial del estado: https://aire.nl.gob.mx/\n\n"
+        f"Darte de baja en un clic: {unsubscribe_url}\n"
+        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias."
+    )
+    body = (
+        f"<p>La lectura disponible para <strong>{html.escape(city)}</strong> marca "
+        f"<strong>AQI {aqi} ({html.escape(category)})</strong>, medida el {html.escape(when)} (hora de Monterrey).</p>"
+        "<p>Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
+        "reduce la actividad intensa al aire libre.</p>"
+        f'<p><a href="{html.escape(site_url)}/">Ver detalle y recomendaciones</a> · '
+        '<a href="https://aire.nl.gob.mx/">Fuente oficial del estado</a></p>'
+        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja</a> · '
+        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias.</p>"
+    )
+    return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
+
+
+class SupabaseAlertsRepository:
+    """Acceso a datos con service_role. Aislado para poder probar con un fake."""
+
+    def __init__(self, client):
+        self.client = client
+
+    def get_settings(self) -> AlertSettings:
+        rows = self.client.table("alert_settings").select("*").limit(1).execute().data or []
+        if not rows:
+            return AlertSettings()
+        row = rows[0]
+        return AlertSettings(
+            default_threshold_aqi=int(row["default_threshold_aqi"]),
+            cooldown_hours=int(row["cooldown_hours"]),
+            max_reading_age_minutes=int(row["max_reading_age_minutes"]),
+            pending_expiry_days=int(row["pending_expiry_days"]),
+        )
+
+    def get_latest_readings(self) -> list[dict]:
+        return self.client.rpc("get_latest_air_quality_per_city").execute().data or []
+
+    def get_city_states(self) -> dict[int, dict]:
+        rows = self.client.table("alert_city_state").select("*").execute().data or []
+        return {int(row["city_id"]): row for row in rows}
+
+    def upsert_city_state(self, row: dict) -> None:
+        self.client.table("alert_city_state").upsert(row, on_conflict="city_id").execute()
+
+    def get_pending_confirmations(self, created_after: datetime) -> list[dict]:
+        return (
+            self.client.table("alert_subscriptions")
+            .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
+            .eq("status", "pending")
+            .is_("confirmation_sent_at", "null")
+            .gte("created_at", created_after.isoformat())
+            .limit(100)
+            .execute()
+            .data
+            or []
+        )
+
+    def mark_confirmation_sent(self, subscription_id: str, now: datetime) -> None:
+        self.client.table("alert_subscriptions").update(
+            {"confirmation_sent_at": now.isoformat(), "updated_at": now.isoformat()}
+        ).eq("id", subscription_id).execute()
+
+    def get_active_subscriptions(self, city_id: int) -> list[dict]:
+        return (
+            self.client.table("alert_subscriptions")
+            .select("id,email,unsubscribe_token")
+            .eq("status", "active")
+            .eq("city_id", city_id)
+            .execute()
+            .data
+            or []
+        )
+
+    def insert_delivery(self, row: dict) -> None:
+        self.client.table("alert_deliveries").insert(row).execute()
+
+
+def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
+    counts = {"sent": 0, "dry_run": 0, "skipped_not_allowlisted": 0, "failed": 0}
+    created_after = now - timedelta(days=settings.pending_expiry_days)
+    for sub in repo.get_pending_confirmations(created_after):
+        city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
+        result = mailer.send(build_confirmation_email(sub, city_name, site_url))
+        counts[result.status] += 1
+        if result.status == "dry_run":
+            # En simulación no se marca como enviado: al activar el envío real sí le llega.
+            continue
+        repo.insert_delivery({
+            "subscription_id": sub["id"], "city_id": sub["city_id"], "kind": "confirmation",
+            "status": result.status, "provider": result.provider, "error": result.error,
+        })
+        if result.status == "sent":
+            repo.mark_confirmation_sent(sub["id"], now)
+    return counts
+
+
+def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
+    summary = {"cities_checked": 0, "cities_alerted": [], "skipped": {}, "deliveries": {}}
+    states = repo.get_city_states()
+    for reading in repo.get_latest_readings():
+        city_id = int(reading["city_id"])
+        state = states.get(city_id)
+        summary["cities_checked"] += 1
+        should_alert, reason = evaluate_city(reading, state, settings, now)
+
+        new_state = {
+            "city_id": city_id,
+            "last_seen_reading_timestamp": reading.get("reading_timestamp"),
+            "last_seen_aqi": reading.get("aqi_us"),
+            "updated_at": now.isoformat(),
+        }
+
+        if should_alert:
+            summary["cities_alerted"].append(reading.get("city_name"))
+            for sub in repo.get_active_subscriptions(city_id):
+                result = mailer.send(build_alert_email(sub, reading, site_url))
+                summary["deliveries"][result.status] = summary["deliveries"].get(result.status, 0) + 1
+                repo.insert_delivery({
+                    "subscription_id": sub["id"], "city_id": city_id, "kind": "alert",
+                    "reading_timestamp": reading.get("reading_timestamp"), "aqi": reading.get("aqi_us"),
+                    "status": result.status, "provider": result.provider, "error": result.error,
+                })
+            new_state.update({
+                "last_alert_at": now.isoformat(),
+                "last_alert_reading_timestamp": reading.get("reading_timestamp"),
+                "last_alert_aqi": reading.get("aqi_us"),
+            })
+        else:
+            summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
+
+        repo.upsert_city_state(new_state)
+    return summary
+
+
+def run_alerts(repo, mailer: Mailer, now: datetime | None = None, site_url: str = DEFAULT_SITE_URL) -> dict:
+    now = now or datetime.now(timezone.utc)
+    settings = repo.get_settings()
+    confirmations = send_pending_confirmations(repo, mailer, settings, now, site_url)
+    alerts = check_city_alerts(repo, mailer, settings, now, site_url)
+    return {"mode": mailer.mode, "threshold": settings.default_threshold_aqi, "confirmations": confirmations, **alerts}
+
+
+def is_missing_schema_error(error: Exception) -> bool:
+    code = getattr(error, "code", None)
+    return code in MISSING_SCHEMA_CODES or any(c in str(error) for c in MISSING_SCHEMA_CODES)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Job de alertas de calidad del aire (#61)")
+    parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+
+    from supabase_client import get_supabase_client
+
+    mailer = build_mailer_from_env()
+    site_url = (os.getenv("ALERTS_SITE_URL") or DEFAULT_SITE_URL).rstrip("/")
+    repo = SupabaseAlertsRepository(get_supabase_client())
+    try:
+        summary = run_alerts(repo, mailer, site_url=site_url)
+    except Exception as error:  # noqa: BLE001 - nunca debe romper la ingesta
+        if is_missing_schema_error(error):
+            logging.warning("Las tablas de alertas no existen todavía (migración sin aplicar). Nada que hacer.")
+            return 0
+        logging.exception("El job de alertas falló")
+        return 1
+    logging.info("Resumen de alertas: %s", summary)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
