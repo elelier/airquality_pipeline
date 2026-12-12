@@ -148,6 +148,8 @@ begin
     set status = 'pending',
         consent_text_version = excluded.consent_text_version,
         consent_at = now(),
+        -- Reinicia la ventana de 7 días: la confirmación y su caducidad usan created_at.
+        created_at = now(),
         confirm_token = gen_random_uuid(),
         unsubscribe_token = gen_random_uuid(),
         confirmation_sent_at = null,

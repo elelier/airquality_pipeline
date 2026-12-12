@@ -178,3 +178,23 @@ def test_missing_schema_is_detected():
     class E(Exception):
         code = "PGRST205"
     assert alerts_job.is_missing_schema_error(E("relation missing"))
+
+
+def test_dry_run_does_not_consume_cooldown_so_real_run_still_alerts():
+    repo = FakeRepo([reading(aqi=130)], active={9: [SUB]})
+    run_alerts(repo, Mailer(mode="dry_run"), now=NOW)
+    assert "last_alert_at" not in repo.states[9]
+
+    mailer = RecordingMailer()
+    summary = run_alerts(repo, mailer, now=NOW + timedelta(minutes=5))
+    assert len(mailer.sent) == 1
+    assert repo.states[9]["last_alert_at"]
+    assert summary["deliveries"] == {"sent": 1}
+
+
+def test_failed_or_skipped_deliveries_do_not_consume_cooldown():
+    repo = FakeRepo([reading(aqi=130)], active={9: [SUB]})
+    run_alerts(repo, RecordingMailer(status="failed"), now=NOW)
+    assert "last_alert_at" not in repo.states[9]
+    run_alerts(repo, RecordingMailer(status="skipped_not_allowlisted"), now=NOW)
+    assert "last_alert_at" not in repo.states[9]

@@ -233,6 +233,7 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
 
         if should_alert:
             summary["cities_alerted"].append(reading.get("city_name"))
+            delivered = 0
             for sub in repo.get_active_subscriptions(city_id):
                 result = mailer.send(build_alert_email(sub, reading, site_url))
                 summary["deliveries"][result.status] = summary["deliveries"].get(result.status, 0) + 1
@@ -241,12 +242,18 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
                     "reading_timestamp": reading.get("reading_timestamp"), "aqi": reading.get("aqi_us"),
                     "status": result.status, "provider": result.provider, "error": result.error,
                 })
+                if result.status == "sent":
+                    delivered += 1
+        if should_alert and delivered > 0:
+            # El cooldown solo avanza si alguien recibió la alerta de verdad. En
+            # dry_run, con la lista de prueba o si el proveedor falla, la
+            # siguiente corrida lo vuelve a intentar.
             new_state.update({
                 "last_alert_at": now.isoformat(),
                 "last_alert_reading_timestamp": reading.get("reading_timestamp"),
                 "last_alert_aqi": reading.get("aqi_us"),
             })
-        else:
+        elif not should_alert:
             summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
 
         repo.upsert_city_state(new_state)
