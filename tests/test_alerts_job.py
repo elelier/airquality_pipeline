@@ -158,7 +158,7 @@ def test_resend_mode_only_sends_to_allowlist(monkeypatch):
     skipped = mailer.send(EmailMessage("someone@else.com", "s", "t", "h"))
     assert ok.status == "sent" and skipped.status == "skipped_not_allowlisted"
     assert len(calls) == 1
-    assert calls[0]["headers"]["List-Unsubscribe-Post"] == "List-Unsubscribe=One-Click"
+    assert calls[0]["headers"] == {"List-Unsubscribe": "<https://x/baja>"}
 
 
 def test_build_mailer_defaults_to_dry_run_and_requires_allowlist_for_resend():

@@ -82,10 +82,9 @@ class Mailer:
             "html": message.html,
         }
         if message.unsubscribe_url:
-            payload["headers"] = {
-                "List-Unsubscribe": f"<{message.unsubscribe_url}>",
-                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-            }
+            # Solo el enlace: el sitio es estático y no recibe el POST de RFC 8058
+            # (List-Unsubscribe-Post). La baja ocurre al abrir el enlace.
+            payload["headers"] = {"List-Unsubscribe": f"<{message.unsubscribe_url}>"}
 
         http = self.session or requests
         try:

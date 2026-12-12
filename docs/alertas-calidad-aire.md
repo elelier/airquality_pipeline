@@ -21,7 +21,7 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 
 - `ALERTS_MAIL_MODE=dry_run` (default): solo escribe en el log, sin enviar nada.
 - `ALERTS_MAIL_MODE=resend` necesita `RESEND_API_KEY` (secret), `ALERTS_MAIL_FROM` (var) y **`ALERTS_EMAIL_ALLOWLIST`** (secret, por ejemplo solo el correo de EL). Sin la lista no arranca, salvo `ALERTS_ALLOW_ALL_RECIPIENTS=true`, que solo se enciende con OK de EL.
-- Cada correo lleva un enlace de baja en un clic y la cabecera `List-Unsubscribe`.
+- Cada correo lleva un enlace de baja en un clic y la cabecera `List-Unsubscribe` con ese enlace. No se usa `List-Unsubscribe-Post` porque el sitio es estático y no recibe POST.
 
 ## Encender en pruebas (con OK de EL)
 
