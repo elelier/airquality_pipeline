@@ -2,11 +2,13 @@
 
 Modos (ALERTS_MAIL_MODE):
 - ``dry_run`` (default): no envía nada; solo registra lo que se habría enviado.
-- ``resend``: envía con la API de Resend (RESEND_API_KEY, ALERTS_MAIL_FROM).
+- ``cloudflare``: envía con Cloudflare Email Sending
+  (CLOUDFLARE_EMAIL_API_TOKEN con permiso "Email Sending Write",
+  CLOUDFLARE_ACCOUNT_ID y ALERTS_MAIL_FROM en un dominio de envío verificado).
 
 Protección para pruebas: si ALERTS_EMAIL_ALLOWLIST tiene correos, solo esos
 reciben correo real; los demás quedan como ``skipped_not_allowlisted``. En modo
-``resend`` la lista es obligatoria salvo ALERTS_ALLOW_ALL_RECIPIENTS=true, que
+``cloudflare`` la lista es obligatoria salvo ALERTS_ALLOW_ALL_RECIPIENTS=true, que
 solo se debe encender con OK explícito de EL.
 """
 
@@ -18,7 +20,8 @@ import os
 
 import requests
 
-RESEND_ENDPOINT = "https://api.resend.com/emails"
+CLOUDFLARE_SEND_ENDPOINT = "https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send"
+REAL_MODES = {"cloudflare"}
 REQUEST_TIMEOUT_SECONDS = 10
 
 
@@ -38,6 +41,18 @@ class SendResult:
     error: str | None = None
 
 
+def parse_sender(sender: str | None) -> dict | str | None:
+    """Convierte "Nombre <correo>" al objeto {address, name} que pide Cloudflare."""
+    if not sender:
+        return sender
+    sender = sender.strip()
+    if sender.endswith(">") and "<" in sender:
+        name, _, address = sender[:-1].rpartition("<")
+        name = name.strip().strip('"')
+        return {"address": address.strip(), "name": name or None}
+    return sender
+
+
 def mask_email(email: str) -> str:
     """Oculta el correo en logs: t***@example.com."""
     local, _, domain = email.partition("@")
@@ -52,12 +67,13 @@ class Mailer:
     allowlist: set[str] = field(default_factory=set)
     allow_all: bool = False
     api_key: str | None = None
+    account_id: str | None = None
     sender: str | None = None
     session: requests.Session | None = None
 
     @property
     def provider(self) -> str:
-        return "resend" if self.mode == "resend" else "dry_run"
+        return self.mode if self.mode in REAL_MODES else "dry_run"
 
     def is_recipient_allowed(self, email: str) -> bool:
         if self.allow_all:
@@ -65,7 +81,7 @@ class Mailer:
         return email.strip().lower() in self.allowlist
 
     def send(self, message: EmailMessage) -> SendResult:
-        if self.mode != "resend":
+        if self.mode not in REAL_MODES:
             logging.info("[dry_run] Correo a %s: %s", mask_email(message.to), message.subject)
             return SendResult(status="dry_run", provider=self.provider)
 
@@ -75,7 +91,7 @@ class Mailer:
 
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         payload: dict = {
-            "from": self.sender,
+            "from": parse_sender(self.sender),
             "to": [message.to],
             "subject": message.subject,
             "text": message.text,
@@ -88,12 +104,27 @@ class Mailer:
 
         http = self.session or requests
         try:
-            response = http.post(RESEND_ENDPOINT, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
+            response = http.post(
+                CLOUDFLARE_SEND_ENDPOINT.format(account_id=self.account_id),
+                json=payload,
+                headers=headers,
+                timeout=REQUEST_TIMEOUT_SECONDS,
+            )
         except requests.RequestException as error:
             return SendResult(status="failed", provider=self.provider, error=type(error).__name__)
 
         if response.status_code >= 300:
             return SendResult(status="failed", provider=self.provider, error=f"http_{response.status_code}")
+
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
+        result = body.get("result") or {}
+        if body.get("success") is False:
+            return SendResult(status="failed", provider=self.provider, error="api_error")
+        if result.get("permanent_bounces") or result.get("suppressed_recipients"):
+            return SendResult(status="failed", provider=self.provider, error="bounced_or_suppressed")
 
         return SendResult(status="sent", provider=self.provider)
 
@@ -108,21 +139,24 @@ def build_mailer_from_env(env: dict[str, str] | None = None) -> Mailer:
     }
     allow_all = (env.get("ALERTS_ALLOW_ALL_RECIPIENTS") or "").strip().lower() == "true"
 
-    if mode not in {"dry_run", "resend"}:
-        raise ValueError("ALERTS_MAIL_MODE debe ser dry_run o resend.")
+    if mode not in {"dry_run", *REAL_MODES}:
+        raise ValueError("ALERTS_MAIL_MODE debe ser dry_run o cloudflare.")
 
-    if mode == "resend":
-        if not env.get("RESEND_API_KEY") or not env.get("ALERTS_MAIL_FROM"):
-            raise ValueError("Modo resend requiere RESEND_API_KEY y ALERTS_MAIL_FROM.")
+    if mode == "cloudflare":
+        if not env.get("CLOUDFLARE_EMAIL_API_TOKEN") or not env.get("CLOUDFLARE_ACCOUNT_ID") or not env.get("ALERTS_MAIL_FROM"):
+            raise ValueError(
+                "Modo cloudflare requiere CLOUDFLARE_EMAIL_API_TOKEN, CLOUDFLARE_ACCOUNT_ID y ALERTS_MAIL_FROM."
+            )
         if not allowlist and not allow_all:
             raise ValueError(
-                "Modo resend requiere ALERTS_EMAIL_ALLOWLIST (pruebas) o ALERTS_ALLOW_ALL_RECIPIENTS=true."
+                "Modo cloudflare requiere ALERTS_EMAIL_ALLOWLIST (pruebas) o ALERTS_ALLOW_ALL_RECIPIENTS=true."
             )
 
     return Mailer(
         mode=mode,
         allowlist=allowlist,
         allow_all=allow_all,
-        api_key=env.get("RESEND_API_KEY"),
+        api_key=env.get("CLOUDFLARE_EMAIL_API_TOKEN"),
+        account_id=env.get("CLOUDFLARE_ACCOUNT_ID"),
         sender=env.get("ALERTS_MAIL_FROM"),
     )

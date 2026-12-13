@@ -20,14 +20,14 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 ## Correo
 
 - `ALERTS_MAIL_MODE=dry_run` (default): solo escribe en el log, sin enviar nada.
-- `ALERTS_MAIL_MODE=resend` necesita `RESEND_API_KEY` (secret), `ALERTS_MAIL_FROM` (var) y **`ALERTS_EMAIL_ALLOWLIST`** (secret, por ejemplo solo el correo de EL). Sin la lista no arranca, salvo `ALERTS_ALLOW_ALL_RECIPIENTS=true`, que solo se enciende con OK de EL.
+- `ALERTS_MAIL_MODE=cloudflare` envía con Cloudflare Email Sending (el dominio `elelier.com` ya está verificado como dominio de envío). Necesita `CLOUDFLARE_EMAIL_API_TOKEN` (secret, token con permiso "Email Sending Write"), `CLOUDFLARE_ACCOUNT_ID` (var), `ALERTS_MAIL_FROM` (var, por ejemplo `MtyRespira <alertas@elelier.com>`) y **`ALERTS_EMAIL_ALLOWLIST`** (secret, por ejemplo solo el correo de EL). Sin la lista no arranca, salvo `ALERTS_ALLOW_ALL_RECIPIENTS=true`, que solo se enciende con OK de EL.
 - Cada correo lleva un enlace de baja en un clic y la cabecera `List-Unsubscribe` con ese enlace. No se usa `List-Unsubscribe-Post` porque el sitio es estático y no recibe POST.
 
 ## Encender en pruebas (con OK de EL)
 
 1. Aplicar la migración en Supabase.
 2. En el repo, crear `ALERTS_JOB_ENABLED=true`. El job corre en `dry_run` y se revisa el log.
-3. Para pruebas reales, crear `ALERTS_MAIL_MODE=resend`, `ALERTS_MAIL_FROM` y los secrets `RESEND_API_KEY` y `ALERTS_EMAIL_ALLOWLIST=<correo de EL>`.
+3. Para pruebas reales, crear las vars `ALERTS_MAIL_MODE=cloudflare`, `ALERTS_MAIL_FROM` y `CLOUDFLARE_ACCOUNT_ID`, y los secrets `CLOUDFLARE_EMAIL_API_TOKEN` y `ALERTS_EMAIL_ALLOWLIST=<correo de EL>`. Mientras la cuenta esté en modo `verified_only`, Cloudflare solo entrega a destinatarios verificados, lo que es una segunda protección.
 
 ## Rollback
 

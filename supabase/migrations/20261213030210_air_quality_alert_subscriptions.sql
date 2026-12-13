@@ -1,7 +1,8 @@
 -- Issue elelier/monterrey-respira#61 · Alertas de calidad del aire por correo.
 --
--- NO APLICADA EN PRODUCCIÓN. Requiere OK explícito de EL y que #54 (aviso de
--- privacidad, responsable y proveedor de correo) esté resuelto.
+-- Aplicada en producción el 13 dic 2026 con OK de EL, con todo apagado: el
+-- formulario (VITE_ALERTS_SUBSCRIBE_ENABLED) y el job (ALERTS_JOB_ENABLED)
+-- siguen apagados hasta su OK.
 --
 -- Diseño:
 -- - Los correos viven SOLO en esta base (tabla con RLS y sin políticas: anon y

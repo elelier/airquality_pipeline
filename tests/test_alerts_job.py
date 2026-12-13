@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 import alerts_job
-from alert_mailer import EmailMessage, Mailer, SendResult, build_mailer_from_env, mask_email
+from alert_mailer import EmailMessage, Mailer, SendResult, build_mailer_from_env, mask_email, parse_sender
 from alerts_job import AlertSettings, evaluate_city, run_alerts
 
 NOW = datetime(2026, 12, 12, 18, 0, tzinfo=timezone.utc)
@@ -61,13 +61,13 @@ class FakeRepo:
 
 class RecordingMailer(Mailer):
     def __init__(self, status="sent"):
-        super().__init__(mode="resend", allow_all=True, api_key="k", sender="s")
+        super().__init__(mode="cloudflare", allow_all=True, api_key="k", account_id="acc", sender="s")
         self.sent: list[EmailMessage] = []
         self._status = status
 
     def send(self, message):
         self.sent.append(message)
-        return SendResult(status=self._status, provider="resend")
+        return SendResult(status=self._status, provider="cloudflare")
 
 
 SUB = {"id": "sub-1", "email": "el@example.com", "unsubscribe_token": "u-tok"}
@@ -145,32 +145,71 @@ def test_dry_run_does_not_mark_confirmation_as_sent():
     assert repo.marked == [] and repo.deliveries == []
 
 
-def test_resend_mode_only_sends_to_allowlist(monkeypatch):
-    calls = []
+class FakeResponse:
+    def __init__(self, status_code=200, body=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {
+            "success": True,
+            "result": {"delivered": ["el@example.com"], "queued": [], "permanent_bounces": [], "suppressed_recipients": []},
+        }
 
-    class FakeResponse:
-        status_code = 200
+    def json(self):
+        return self._body
 
-    class FakeSession:
-        def post(self, url, json, headers, timeout):
-            calls.append(json)
-            return FakeResponse()
 
-    mailer = Mailer(mode="resend", allowlist={"el@example.com"}, api_key="k", sender="MtyRespira <a@b.com>", session=FakeSession())
+class FakeSession:
+    def __init__(self, response=None):
+        self.calls = []
+        self.response = response or FakeResponse()
+
+    def post(self, url, json, headers, timeout):
+        self.calls.append({"url": url, "json": json, "headers": headers})
+        return self.response
+
+
+def test_cloudflare_mode_only_sends_to_allowlist():
+    session = FakeSession()
+    mailer = Mailer(mode="cloudflare", allowlist={"el@example.com"}, api_key="k", account_id="acc123",
+                    sender="MtyRespira <alertas@example.com>", session=session)
     ok = mailer.send(EmailMessage("EL@example.com", "s", "t", "h", "https://x/baja"))
     skipped = mailer.send(EmailMessage("someone@else.com", "s", "t", "h"))
     assert ok.status == "sent" and skipped.status == "skipped_not_allowlisted"
-    assert len(calls) == 1
-    assert calls[0]["headers"] == {"List-Unsubscribe": "<https://x/baja>"}
+    assert len(session.calls) == 1
+    call = session.calls[0]
+    assert call["url"] == "https://api.cloudflare.com/client/v4/accounts/acc123/email/sending/send"
+    assert call["headers"]["Authorization"] == "Bearer k"
+    assert call["json"]["from"] == {"address": "alertas@example.com", "name": "MtyRespira"}
+    assert call["json"]["headers"] == {"List-Unsubscribe": "<https://x/baja>"}
 
 
-def test_build_mailer_defaults_to_dry_run_and_requires_allowlist_for_resend():
+def test_cloudflare_bounce_or_api_error_is_failed():
+    bounced = FakeResponse(body={"success": True, "result": {"delivered": [], "queued": [],
+                                 "permanent_bounces": ["el@example.com"], "suppressed_recipients": []}})
+    mailer = Mailer(mode="cloudflare", allow_all=True, api_key="k", account_id="a", sender="a@b.com",
+                    session=FakeSession(bounced))
+    assert mailer.send(EmailMessage("el@example.com", "s", "t", "h")).status == "failed"
+    denied = Mailer(mode="cloudflare", allow_all=True, api_key="k", account_id="a", sender="a@b.com",
+                    session=FakeSession(FakeResponse(403, {"success": False})))
+    assert denied.send(EmailMessage("el@example.com", "s", "t", "h")).error == "http_403"
+
+
+def test_parse_sender():
+    assert parse_sender("alertas@example.com") == "alertas@example.com"
+    assert parse_sender('"Mty Respira" <a@b.com>') == {"address": "a@b.com", "name": "Mty Respira"}
+
+
+def test_build_mailer_defaults_to_dry_run_and_requires_allowlist_for_cloudflare():
     assert build_mailer_from_env({}).mode == "dry_run"
+    base = {"ALERTS_MAIL_MODE": "cloudflare", "CLOUDFLARE_EMAIL_API_TOKEN": "k", "CLOUDFLARE_ACCOUNT_ID": "acc",
+            "ALERTS_MAIL_FROM": "a@b.com"}
     with pytest.raises(ValueError):
-        build_mailer_from_env({"ALERTS_MAIL_MODE": "resend", "RESEND_API_KEY": "k", "ALERTS_MAIL_FROM": "a@b.com"})
-    mailer = build_mailer_from_env({"ALERTS_MAIL_MODE": "resend", "RESEND_API_KEY": "k", "ALERTS_MAIL_FROM": "a@b.com",
-                                    "ALERTS_EMAIL_ALLOWLIST": " EL@example.com , "})
-    assert mailer.allowlist == {"el@example.com"}
+        build_mailer_from_env(base)
+    with pytest.raises(ValueError):
+        build_mailer_from_env({**base, "CLOUDFLARE_ACCOUNT_ID": "", "ALERTS_EMAIL_ALLOWLIST": "el@example.com"})
+    with pytest.raises(ValueError):
+        build_mailer_from_env({"ALERTS_MAIL_MODE": "resend"})
+    mailer = build_mailer_from_env({**base, "ALERTS_EMAIL_ALLOWLIST": " EL@example.com , "})
+    assert mailer.allowlist == {"el@example.com"} and mailer.account_id == "acc"
 
 
 def test_mask_email_hides_address():

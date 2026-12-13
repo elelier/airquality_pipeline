@@ -200,7 +200,7 @@ class SupabaseAlertsRepository:
 def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
     counts = {"sent": 0, "dry_run": 0, "skipped_not_allowlisted": 0, "failed": 0}
     created_after = now - timedelta(days=settings.pending_expiry_days)
-    only_emails = mailer.allowlist if mailer.mode == "resend" and not mailer.allow_all else None
+    only_emails = mailer.allowlist if mailer.provider != "dry_run" and not mailer.allow_all else None
     for sub in repo.get_pending_confirmations(created_after, only_emails):
         city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
         result = mailer.send(build_confirmation_email(sub, city_name, site_url))
