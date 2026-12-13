@@ -316,3 +316,11 @@ def test_supabase_repo_paginates_active_subscriptions():
 
     rows = SupabaseAlertsRepository(Client()).get_active_subscriptions(9, page_size=2)
     assert [r["id"] for r in rows] == [d["id"] for d in data]
+
+
+def test_build_mailer_strips_whitespace_from_pasted_secrets():
+    mailer = build_mailer_from_env({
+        "ALERTS_MAIL_MODE": "cloudflare", "CLOUDFLARE_EMAIL_API_TOKEN": "tok\n", "CLOUDFLARE_ACCOUNT_ID": " acc \n",
+        "ALERTS_MAIL_FROM": "MtyRespira <a@b.com>\n", "ALERTS_EMAIL_ALLOWLIST": "el@example.com",
+    })
+    assert mailer.api_key == "tok" and mailer.account_id == "acc" and mailer.sender == "MtyRespira <a@b.com>"
