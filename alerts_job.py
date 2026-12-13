@@ -20,7 +20,7 @@ import os
 import sys
 from zoneinfo import ZoneInfo
 
-from alert_mailer import EmailMessage, Mailer, build_mailer_from_env
+from alert_mailer import PERMANENT_FAILURE_ERRORS, EmailMessage, Mailer, build_mailer_from_env
 
 MONTERREY_TZ = ZoneInfo("America/Monterrey")
 DEFAULT_SITE_URL = "https://mtyrespira.elelier.com"
@@ -212,7 +212,9 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
             "subscription_id": sub["id"], "city_id": sub["city_id"], "kind": "confirmation",
             "status": result.status, "provider": result.provider, "error": result.error,
         })
-        if result.status == "sent":
+        # Un rebote permanente también sale de la cola: reintentarlo no sirve y
+        # bloquearía a los suscriptores siguientes. Las fallas transitorias se reintentan.
+        if result.status == "sent" or (result.status == "failed" and result.error in PERMANENT_FAILURE_ERRORS):
             repo.mark_confirmation_sent(sub["id"], now)
     return counts
 

@@ -60,14 +60,15 @@ class FakeRepo:
 
 
 class RecordingMailer(Mailer):
-    def __init__(self, status="sent"):
+    def __init__(self, status="sent", error=None):
         super().__init__(mode="cloudflare", allow_all=True, api_key="k", account_id="acc", sender="s")
         self.sent: list[EmailMessage] = []
         self._status = status
+        self._error = error
 
     def send(self, message):
         self.sent.append(message)
-        return SendResult(status=self._status, provider="cloudflare")
+        return SendResult(status=self._status, provider="cloudflare", error=self._error)
 
 
 SUB = {"id": "sub-1", "email": "el@example.com", "unsubscribe_token": "u-tok"}
@@ -134,6 +135,18 @@ def test_confirmation_email_contains_both_links_and_is_marked_sent():
     assert "https://preview.example/alertas/confirmar?token=c-tok" in mailer.sent[0].text
     assert "https://preview.example/alertas/baja?token=u-tok" in mailer.sent[0].text
     assert repo.marked == ["p1"]
+
+
+def test_permanent_bounce_leaves_confirmation_queue_but_transient_failure_retries():
+    pending = [{"id": "p1", "email": "el@example.com", "city_id": 9, "confirm_token": "c",
+                "unsubscribe_token": "u", "cities": {"name": "Monterrey"}}]
+    bounced = FakeRepo([], pending=pending)
+    run_alerts(bounced, RecordingMailer(status="failed", error="bounced_or_suppressed"), now=NOW)
+    assert bounced.marked == ["p1"]
+    assert bounced.deliveries[0]["error"] == "bounced_or_suppressed"
+    transient = FakeRepo([], pending=list(pending))
+    run_alerts(transient, RecordingMailer(status="failed", error="http_503"), now=NOW)
+    assert transient.marked == []
 
 
 def test_dry_run_does_not_mark_confirmation_as_sent():

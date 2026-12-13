@@ -22,6 +22,8 @@ import requests
 
 CLOUDFLARE_SEND_ENDPOINT = "https://api.cloudflare.com/client/v4/accounts/{account_id}/email/sending/send"
 REAL_MODES = {"cloudflare"}
+# Fallas que no se arreglan reintentando (rebote permanente o lista de supresión).
+PERMANENT_FAILURE_ERRORS = {"bounced_or_suppressed"}
 REQUEST_TIMEOUT_SECONDS = 10
 
 
