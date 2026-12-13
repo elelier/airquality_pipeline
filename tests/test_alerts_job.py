@@ -29,6 +29,11 @@ class FakeRepo:
         self.deliveries = []
         self.marked = []
         self.upserts = []
+        self.purge_cutoffs = []
+
+    def purge_expired(self, cutoff):
+        self.purge_cutoffs.append(cutoff)
+        return 0
 
     def get_settings(self):
         return self.settings
@@ -270,3 +275,10 @@ def test_allowlist_filters_confirmation_queue_before_the_batch_limit():
     assert repo.pending_filter == {"el@example.com"}
     assert [m.to for m in mailer.sent] == ["el@example.com"]
     assert repo.marked == ["el"]
+
+
+def test_run_alerts_purges_data_older_than_30_days():
+    repo = FakeRepo([])
+    summary = run_alerts(repo, Mailer(mode="dry_run"), now=NOW)
+    assert repo.purge_cutoffs == [NOW - timedelta(days=30)]
+    assert summary["purged"] == 0

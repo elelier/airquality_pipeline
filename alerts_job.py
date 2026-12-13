@@ -27,6 +27,10 @@ DEFAULT_SITE_URL = "https://mtyrespira.elelier.com"
 MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
 
 
+# Aviso de privacidad: pendientes sin confirmar y bajas se borran a los 30 días.
+DATA_RETENTION_DAYS = 30
+
+
 @dataclass(frozen=True)
 class AlertSettings:
     default_threshold_aqi: int = 100
@@ -196,6 +200,18 @@ class SupabaseAlertsRepository:
     def insert_delivery(self, row: dict) -> None:
         self.client.table("alert_deliveries").insert(row).execute()
 
+    def purge_expired(self, cutoff: datetime) -> int:
+        """Borra pendientes sin confirmar y bajas más viejas que ``cutoff``."""
+        pending = (
+            self.client.table("alert_subscriptions").delete()
+            .eq("status", "pending").lt("created_at", cutoff.isoformat()).execute().data or []
+        )
+        unsubscribed = (
+            self.client.table("alert_subscriptions").delete()
+            .eq("status", "unsubscribed").lt("unsubscribed_at", cutoff.isoformat()).execute().data or []
+        )
+        return len(pending) + len(unsubscribed)
+
 
 def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
     counts = {"sent": 0, "dry_run": 0, "skipped_not_allowlisted": 0, "failed": 0}
@@ -267,9 +283,10 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
 def run_alerts(repo, mailer: Mailer, now: datetime | None = None, site_url: str = DEFAULT_SITE_URL) -> dict:
     now = now or datetime.now(timezone.utc)
     settings = repo.get_settings()
+    purged = repo.purge_expired(now - timedelta(days=DATA_RETENTION_DAYS))
     confirmations = send_pending_confirmations(repo, mailer, settings, now, site_url)
     alerts = check_city_alerts(repo, mailer, settings, now, site_url)
-    return {"mode": mailer.mode, "threshold": settings.default_threshold_aqi, "confirmations": confirmations, **alerts}
+    return {"mode": mailer.mode, "threshold": settings.default_threshold_aqi, "confirmations": confirmations, "purged": purged, **alerts}
 
 
 def is_missing_schema_error(error: Exception) -> bool:

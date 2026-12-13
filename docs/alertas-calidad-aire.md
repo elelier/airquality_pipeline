@@ -17,6 +17,11 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 - No se repite la alerta de la misma ciudad durante `cooldown_hours` (12) ni dos veces para la misma lectura.
 - Corre cada vez que corre la ingesta (~3 h). La alerta puede llegar horas después de la medición; el correo lo dice.
 
+## Datos
+
+- Cada corrida borra las suscripciones pendientes creadas hace más de 30 días y las bajas de hace más de 30 días, como dice el aviso de privacidad.
+- Umbral: AQI EPA 100, aprobado por EL el 13 dic 2026.
+
 ## Correo
 
 - `ALERTS_MAIL_MODE=dry_run` (default): solo escribe en el log, sin enviar nada.
