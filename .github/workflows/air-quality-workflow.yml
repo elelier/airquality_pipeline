@@ -137,8 +137,8 @@ jobs:
         shell: bash
       - name: Alertas de calidad del aire por correo (#61)
         # Apagado hasta que EL cree la variable ALERTS_JOB_ENABLED=true en el repo.
-        # Por defecto simula (dry_run): no manda correos reales.
-        if: success() && vars.ALERTS_JOB_ENABLED == 'true'
+        # Por defecto simula (dry_run): no manda correos reales. No corre en PRs.
+        if: success() && github.event_name != 'pull_request' && vars.ALERTS_JOB_ENABLED == 'true'
         continue-on-error: true
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
