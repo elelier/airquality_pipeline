@@ -6,7 +6,7 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 
 | Pieza | Dónde | Estado |
 |---|---|---|
-| Tablas y RPC públicas | `supabase/migrations/20261212190000_air_quality_alert_subscriptions.sql` | Sin aplicar |
+| Tablas y RPC públicas | `supabase/migrations/20261213030210_air_quality_alert_subscriptions.sql` | Aplicada en producción el 13 dic 2026 (todo apagado) |
 | Job | `alerts_job.py` + `alert_mailer.py`, paso del workflow después de `main.py` | Apagado (`vars.ALERTS_JOB_ENABLED`) |
 | Formulario, confirmación y baja | elelier/monterrey-respira (bandera `VITE_ALERTS_SUBSCRIBE_ENABLED`) | Apagado |
 
