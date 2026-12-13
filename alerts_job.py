@@ -186,16 +186,30 @@ class SupabaseAlertsRepository:
             {"confirmation_sent_at": now.isoformat(), "updated_at": now.isoformat()}
         ).eq("id", subscription_id).execute()
 
-    def get_active_subscriptions(self, city_id: int) -> list[dict]:
-        return (
-            self.client.table("alert_subscriptions")
-            .select("id,email,unsubscribe_token")
-            .eq("status", "active")
-            .eq("city_id", city_id)
-            .execute()
-            .data
-            or []
-        )
+    def get_active_subscriptions(self, city_id: int, page_size: int = 500) -> list[dict]:
+        """Trae todas las suscripciones activas por páginas (orden estable por id).
+
+        PostgREST corta las respuestas largas; sin paginar, la alerta avanzaría el
+        cooldown sin haber llegado a todos.
+        """
+        rows: list[dict] = []
+        start = 0
+        while True:
+            page = (
+                self.client.table("alert_subscriptions")
+                .select("id,email,unsubscribe_token")
+                .eq("status", "active")
+                .eq("city_id", city_id)
+                .order("id")
+                .range(start, start + page_size - 1)
+                .execute()
+                .data
+                or []
+            )
+            rows.extend(page)
+            if len(page) < page_size:
+                return rows
+            start += page_size
 
     def insert_delivery(self, row: dict) -> None:
         self.client.table("alert_deliveries").insert(row).execute()

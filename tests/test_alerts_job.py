@@ -282,3 +282,37 @@ def test_run_alerts_purges_data_older_than_30_days():
     summary = run_alerts(repo, Mailer(mode="dry_run"), now=NOW)
     assert repo.purge_cutoffs == [NOW - timedelta(days=30)]
     assert summary["purged"] == 0
+
+
+def test_supabase_repo_paginates_active_subscriptions():
+    from alerts_job import SupabaseAlertsRepository
+
+    data = [{"id": f"s{i:03d}", "email": f"u{i}@example.com", "unsubscribe_token": "t"} for i in range(5)]
+
+    class Query:
+        def __init__(self):
+            self.bounds = None
+
+        def select(self, *_):
+            return self
+
+        def eq(self, *_):
+            return self
+
+        def order(self, *_):
+            return self
+
+        def range(self, start, end):
+            self.bounds = (start, end)
+            return self
+
+        def execute(self):
+            start, end = self.bounds
+            return type("R", (), {"data": data[start:end + 1]})()
+
+    class Client:
+        def table(self, _):
+            return Query()
+
+    rows = SupabaseAlertsRepository(Client()).get_active_subscriptions(9, page_size=2)
+    assert [r["id"] for r in rows] == [d["id"] for d in data]
