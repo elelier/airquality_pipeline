@@ -145,7 +145,8 @@ def build_mailer_from_env(env: dict[str, str] | None = None) -> Mailer:
         raise ValueError("ALERTS_MAIL_MODE debe ser dry_run o cloudflare.")
 
     if mode == "cloudflare":
-        if not env.get("CLOUDFLARE_EMAIL_API_TOKEN") or not env.get("CLOUDFLARE_ACCOUNT_ID") or not env.get("ALERTS_MAIL_FROM"):
+        required = ("CLOUDFLARE_EMAIL_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "ALERTS_MAIL_FROM")
+        if not all((env.get(name) or "").strip() for name in required):
             raise ValueError(
                 "Modo cloudflare requiere CLOUDFLARE_EMAIL_API_TOKEN, CLOUDFLARE_ACCOUNT_ID y ALERTS_MAIL_FROM."
             )
@@ -158,7 +159,9 @@ def build_mailer_from_env(env: dict[str, str] | None = None) -> Mailer:
         mode=mode,
         allowlist=allowlist,
         allow_all=allow_all,
-        api_key=env.get("CLOUDFLARE_EMAIL_API_TOKEN"),
-        account_id=env.get("CLOUDFLARE_ACCOUNT_ID"),
-        sender=env.get("ALERTS_MAIL_FROM"),
+        # Los secrets pegados a mano suelen traer un salto de línea al final, y
+        # requests rechaza la cabecera Authorization (InvalidHeader).
+        api_key=(env.get("CLOUDFLARE_EMAIL_API_TOKEN") or "").strip() or None,
+        account_id=(env.get("CLOUDFLARE_ACCOUNT_ID") or "").strip() or None,
+        sender=(env.get("ALERTS_MAIL_FROM") or "").strip() or None,
     )
