@@ -19,7 +19,7 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 
 ## Datos
 
-- Cada corrida borra las suscripciones pendientes creadas hace más de 30 días y las bajas de hace más de 30 días, como dice el aviso de privacidad.
+- Cada corrida borra las suscripciones pendientes creadas hace más de 10 días y las bajas de hace más de 10 días, como dice el aviso de privacidad.
 - Umbral: AQI EPA 100, aprobado por EL el 13 dic 2026.
 
 ## Correo

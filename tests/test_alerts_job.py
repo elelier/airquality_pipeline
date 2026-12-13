@@ -277,10 +277,10 @@ def test_allowlist_filters_confirmation_queue_before_the_batch_limit():
     assert repo.marked == ["el"]
 
 
-def test_run_alerts_purges_data_older_than_30_days():
+def test_run_alerts_purges_data_older_than_10_days():
     repo = FakeRepo([])
     summary = run_alerts(repo, Mailer(mode="dry_run"), now=NOW)
-    assert repo.purge_cutoffs == [NOW - timedelta(days=30)]
+    assert repo.purge_cutoffs == [NOW - timedelta(days=10)]
     assert summary["purged"] == 0
 
 

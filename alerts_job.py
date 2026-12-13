@@ -27,8 +27,8 @@ DEFAULT_SITE_URL = "https://mtyrespira.elelier.com"
 MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
 
 
-# Aviso de privacidad: pendientes sin confirmar y bajas se borran a los 30 días.
-DATA_RETENTION_DAYS = 30
+# Aviso de privacidad: pendientes sin confirmar y bajas se borran a los 10 días.
+DATA_RETENTION_DAYS = 10
 
 
 @dataclass(frozen=True)
