@@ -20,7 +20,7 @@ import os
 import sys
 from zoneinfo import ZoneInfo
 
-from alert_mailer import PERMANENT_FAILURE_ERRORS, EmailMessage, Mailer, build_mailer_from_env
+from alert_mailer import PERMANENT_FAILURE_ERRORS, QUOTA_ERRORS, EmailMessage, Mailer, build_mailer_from_env
 
 MONTERREY_TZ = ZoneInfo("America/Monterrey")
 DEFAULT_SITE_URL = "https://mtyrespira.elelier.com"
@@ -214,6 +214,33 @@ class SupabaseAlertsRepository:
     def insert_delivery(self, row: dict) -> None:
         self.client.table("alert_deliveries").insert(row).execute()
 
+    def count_sent_since(self, since: datetime) -> int:
+        """Correos reales enviados desde ``since`` (para el cupo diario del proveedor)."""
+        response = (
+            self.client.table("alert_deliveries")
+            .select("id", count="exact")
+            .eq("status", "sent")
+            .gte("created_at", since.isoformat())
+            .limit(1)
+            .execute()
+        )
+        return int(response.count or 0)
+
+    def get_recent_alert_recipients(self, city_id: int, since: datetime) -> set[str]:
+        """Suscripciones que ya recibieron una alerta de esta ciudad desde ``since``."""
+        rows = (
+            self.client.table("alert_deliveries")
+            .select("subscription_id")
+            .eq("kind", "alert")
+            .eq("status", "sent")
+            .eq("city_id", city_id)
+            .gte("created_at", since.isoformat())
+            .execute()
+            .data
+            or []
+        )
+        return {row["subscription_id"] for row in rows if row.get("subscription_id")}
+
     def purge_expired(self, cutoff: datetime) -> int:
         """Borra pendientes sin confirmar y bajas más viejas que ``cutoff``."""
         pending = (
@@ -234,6 +261,10 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
     for sub in repo.get_pending_confirmations(created_after, only_emails):
         city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
         result = mailer.send(build_confirmation_email(sub, city_name, site_url))
+        if result.error in QUOTA_ERRORS:
+            # Sin cupo: se queda pendiente y sale en la siguiente corrida.
+            counts["quota_exhausted"] = True
+            break
         counts[result.status] += 1
         if result.status == "dry_run":
             # En simulación no se marca como enviado: al activar el envío real sí le llega.
@@ -241,6 +272,7 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
         repo.insert_delivery({
             "subscription_id": sub["id"], "city_id": sub["city_id"], "kind": "confirmation",
             "status": result.status, "provider": result.provider, "error": result.error,
+            "created_at": now.isoformat(),
         })
         # Un rebote permanente también sale de la cola: reintentarlo no sirve y
         # bloquearía a los suscriptores siguientes. Las fallas transitorias se reintentan.
@@ -268,20 +300,33 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
         if should_alert:
             summary["cities_alerted"].append(reading.get("city_name"))
             delivered = 0
+            cut_by_quota = False
+            # Si una corrida anterior se quedó sin cupo a la mitad, no repite a
+            # quien ya recibió esta alerta dentro del cooldown.
+            already = repo.get_recent_alert_recipients(city_id, now - timedelta(hours=settings.cooldown_hours))
             for sub in repo.get_active_subscriptions(city_id):
+                if sub["id"] in already:
+                    delivered += 1
+                    continue
                 result = mailer.send(build_alert_email(sub, reading, site_url))
+                if result.error in QUOTA_ERRORS:
+                    cut_by_quota = True
+                    summary["quota_exhausted"] = True
+                    break
                 summary["deliveries"][result.status] = summary["deliveries"].get(result.status, 0) + 1
                 repo.insert_delivery({
                     "subscription_id": sub["id"], "city_id": city_id, "kind": "alert",
                     "reading_timestamp": reading.get("reading_timestamp"), "aqi": reading.get("aqi_us"),
                     "status": result.status, "provider": result.provider, "error": result.error,
+                    "created_at": now.isoformat(),
                 })
                 if result.status == "sent":
                     delivered += 1
-        if should_alert and delivered > 0:
+        if should_alert and delivered > 0 and not cut_by_quota:
             # El cooldown solo avanza si alguien recibió la alerta de verdad. En
             # dry_run, con la lista de prueba o si el proveedor falla, la
-            # siguiente corrida lo vuelve a intentar.
+            # siguiente corrida lo vuelve a intentar. Si se acabó el cupo a la
+            # mitad, también: la siguiente corrida manda solo a los que faltan.
             new_state.update({
                 "last_alert_at": now.isoformat(),
                 "last_alert_reading_timestamp": reading.get("reading_timestamp"),
@@ -298,6 +343,9 @@ def run_alerts(repo, mailer: Mailer, now: datetime | None = None, site_url: str 
     now = now or datetime.now(timezone.utc)
     settings = repo.get_settings()
     purged = repo.purge_expired(now - timedelta(days=DATA_RETENTION_DAYS))
+    if mailer.daily_limit is not None and mailer.provider != "dry_run":
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        mailer.budget = max(0, mailer.daily_limit - repo.count_sent_since(day_start))
     confirmations = send_pending_confirmations(repo, mailer, settings, now, site_url)
     alerts = check_city_alerts(repo, mailer, settings, now, site_url)
     return {"mode": mailer.mode, "threshold": settings.default_threshold_aqi, "confirmations": confirmations, "purged": purged, **alerts}
