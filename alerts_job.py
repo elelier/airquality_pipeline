@@ -29,6 +29,8 @@ MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
 
 # Aviso de privacidad: pendientes sin confirmar y bajas se borran a los 10 días.
 DATA_RETENTION_DAYS = 10
+# Historial de alertas que se mira para repartir el cupo diario entre suscriptores.
+ALERT_HISTORY_DAYS = 7
 
 
 @dataclass(frozen=True)
@@ -226,11 +228,11 @@ class SupabaseAlertsRepository:
         )
         return int(response.count or 0)
 
-    def get_recent_alert_recipients(self, city_id: int, since: datetime) -> set[str]:
-        """Suscripciones que ya recibieron una alerta de esta ciudad desde ``since``."""
+    def get_last_alert_times(self, city_id: int, since: datetime) -> dict[str, str]:
+        """Última alerta enviada de esta ciudad a cada suscripción desde ``since``."""
         rows = (
             self.client.table("alert_deliveries")
-            .select("subscription_id")
+            .select("subscription_id,created_at")
             .eq("kind", "alert")
             .eq("status", "sent")
             .eq("city_id", city_id)
@@ -239,7 +241,12 @@ class SupabaseAlertsRepository:
             .data
             or []
         )
-        return {row["subscription_id"] for row in rows if row.get("subscription_id")}
+        last: dict[str, str] = {}
+        for row in rows:
+            sub_id = row.get("subscription_id")
+            if sub_id and row["created_at"] > last.get(sub_id, ""):
+                last[sub_id] = row["created_at"]
+        return last
 
     def purge_expired(self, cutoff: datetime) -> int:
         """Borra pendientes sin confirmar y bajas más viejas que ``cutoff``."""
@@ -302,10 +309,14 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
             delivered = 0
             cut_by_quota = False
             # Si una corrida anterior se quedó sin cupo a la mitad, no repite a
-            # quien ya recibió esta alerta dentro del cooldown.
-            already = repo.get_recent_alert_recipients(city_id, now - timedelta(hours=settings.cooldown_hours))
-            for sub in repo.get_active_subscriptions(city_id):
-                if sub["id"] in already:
+            # quien ya recibió esta alerta dentro del cooldown, y manda primero a
+            # quien lleva más tiempo sin recibir una (o nunca la recibió), para
+            # que el cupo diario no se gaste siempre en los mismos.
+            last_sent = repo.get_last_alert_times(city_id, now - timedelta(days=ALERT_HISTORY_DAYS))
+            cooldown_start = (now - timedelta(hours=settings.cooldown_hours)).isoformat()
+            subs = sorted(repo.get_active_subscriptions(city_id), key=lambda sub: last_sent.get(sub["id"], ""))
+            for sub in subs:
+                if last_sent.get(sub["id"], "") >= cooldown_start:
                     delivered += 1
                     continue
                 result = mailer.send(build_alert_email(sub, reading, site_url))

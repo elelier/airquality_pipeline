@@ -63,12 +63,13 @@ class FakeRepo:
     def count_sent_since(self, since):
         return sum(1 for d in self.deliveries if d["status"] == "sent" and d["created_at"] >= since.isoformat())
 
-    def get_recent_alert_recipients(self, city_id, since):
-        return {
-            d["subscription_id"] for d in self.deliveries
-            if d["kind"] == "alert" and d["status"] == "sent" and d["city_id"] == city_id
-            and d["created_at"] >= since.isoformat()
-        }
+    def get_last_alert_times(self, city_id, since):
+        last = {}
+        for d in self.deliveries:
+            if (d["kind"] == "alert" and d["status"] == "sent" and d["city_id"] == city_id
+                    and d["created_at"] >= since.isoformat()):
+                last[d["subscription_id"]] = max(last.get(d["subscription_id"], ""), d["created_at"])
+        return last
 
     def insert_delivery(self, row):
         self.deliveries.append(row)
@@ -437,3 +438,15 @@ def test_confirmations_stop_on_quota_and_stay_pending():
     assert summary["confirmations"]["sent"] == 1
     assert summary["confirmations"]["quota_exhausted"] is True
     assert len(repo.deliveries) == 1
+
+
+def test_daily_quota_rotates_so_no_subscriber_is_starved():
+    subs = [{"id": f"s{i}", "email": f"u{i}@example.com", "unsubscribe_token": "u"} for i in range(3)]
+    repo = FakeRepo([reading(aqi=130)], active={9: subs})
+    run_alerts(repo, resend_mailer(FakeSession(FakeResponse(200, {"id": "a"})), daily_limit=2), now=NOW)
+    # Al día siguiente (fuera del cooldown), el cupo vuelve a ser 2 y el aire sigue mal.
+    tomorrow = NOW + timedelta(days=1)
+    repo.readings = [{**reading(aqi=130), "reading_timestamp": (tomorrow - timedelta(minutes=10)).isoformat()}]
+    session = FakeSession(FakeResponse(200, {"id": "a"}))
+    run_alerts(repo, resend_mailer(session, daily_limit=2), now=tomorrow)
+    assert session.calls[0]["json"]["to"] == ["u2@example.com"]
