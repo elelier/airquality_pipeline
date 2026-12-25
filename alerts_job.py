@@ -228,25 +228,32 @@ class SupabaseAlertsRepository:
         )
         return int(response.count or 0)
 
-    def get_last_alert_times(self, city_id: int, since: datetime) -> dict[str, str]:
+    def get_last_alert_times(self, city_id: int, since: datetime, page_size: int = 500) -> dict[str, str]:
         """Última alerta enviada de esta ciudad a cada suscripción desde ``since``."""
-        rows = (
-            self.client.table("alert_deliveries")
-            .select("subscription_id,created_at")
-            .eq("kind", "alert")
-            .eq("status", "sent")
-            .eq("city_id", city_id)
-            .gte("created_at", since.isoformat())
-            .execute()
-            .data
-            or []
-        )
         last: dict[str, str] = {}
-        for row in rows:
-            sub_id = row.get("subscription_id")
-            if sub_id and row["created_at"] > last.get(sub_id, ""):
-                last[sub_id] = row["created_at"]
-        return last
+        start = 0
+        while True:
+            # Paginado como get_active_subscriptions: PostgREST corta respuestas largas.
+            page = (
+                self.client.table("alert_deliveries")
+                .select("subscription_id,created_at")
+                .eq("kind", "alert")
+                .eq("status", "sent")
+                .eq("city_id", city_id)
+                .gte("created_at", since.isoformat())
+                .order("id")
+                .range(start, start + page_size - 1)
+                .execute()
+                .data
+                or []
+            )
+            for row in page:
+                sub_id = row.get("subscription_id")
+                if sub_id and row["created_at"] > last.get(sub_id, ""):
+                    last[sub_id] = row["created_at"]
+            if len(page) < page_size:
+                return last
+            start += page_size
 
     def purge_expired(self, cutoff: datetime) -> int:
         """Borra pendientes sin confirmar y bajas más viejas que ``cutoff``."""
