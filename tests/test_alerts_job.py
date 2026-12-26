@@ -60,6 +60,17 @@ class FakeRepo:
     def get_active_subscriptions(self, city_id):
         return self.active.get(city_id, [])
 
+    def count_sent_since(self, since):
+        return sum(1 for d in self.deliveries if d["status"] == "sent" and d["created_at"] >= since.isoformat())
+
+    def get_last_alert_times(self, city_id, since):
+        last = {}
+        for d in self.deliveries:
+            if (d["kind"] == "alert" and d["status"] == "sent" and d["city_id"] == city_id
+                    and d["created_at"] >= since.isoformat()):
+                last[d["subscription_id"]] = max(last.get(d["subscription_id"], ""), d["created_at"])
+        return last
+
     def insert_delivery(self, row):
         self.deliveries.append(row)
 
@@ -324,3 +335,118 @@ def test_build_mailer_strips_whitespace_from_pasted_secrets():
         "ALERTS_MAIL_FROM": "MtyRespira <a@b.com>\n", "ALERTS_EMAIL_ALLOWLIST": "el@example.com",
     })
     assert mailer.api_key == "tok" and mailer.account_id == "acc" and mailer.sender == "MtyRespira <a@b.com>"
+
+
+# --- Resend y cupo diario ---------------------------------------------------
+
+def resend_mailer(session, **kwargs):
+    return Mailer(mode="resend", allow_all=True, api_key="re_test", sender="MtyRespira <alertas@example.com>",
+                  session=session, **kwargs)
+
+
+def test_resend_send_posts_to_resend_with_unsubscribe_header():
+    session = FakeSession(FakeResponse(200, {"id": "abc"}))
+    result = resend_mailer(session).send(EmailMessage("el@example.com", "Hola", "t", "<p>h</p>", "https://x/baja"))
+    assert result.status == "sent" and result.provider == "resend"
+    call = session.calls[0]
+    assert call["url"] == "https://api.resend.com/emails"
+    assert call["headers"]["Authorization"] == "Bearer re_test"
+    assert call["json"]["from"] == "MtyRespira <alertas@example.com>"
+    assert call["json"]["to"] == ["el@example.com"]
+    assert call["json"]["headers"] == {"List-Unsubscribe": "<https://x/baja>"}
+
+
+def test_resend_429_stops_further_sends_in_the_run():
+    session = FakeSession(FakeResponse(429, {"name": "rate_limit_exceeded"}))
+    mailer = resend_mailer(session)
+    first = mailer.send(EmailMessage("el@example.com", "a", "t", "h"))
+    second = mailer.send(EmailMessage("el@example.com", "b", "t", "h"))
+    assert first.error == "rate_limited" and second.error == "rate_limited"
+    assert len(session.calls) == 1
+
+
+def test_resend_http_error_is_transient_failure():
+    result = resend_mailer(FakeSession(FakeResponse(422, {}))).send(EmailMessage("el@example.com", "a", "t", "h"))
+    assert result.status == "failed" and result.error == "http_422"
+
+
+def test_budget_blocks_sends_without_calling_provider():
+    session = FakeSession(FakeResponse(200, {"id": "abc"}))
+    mailer = resend_mailer(session, budget=1)
+    assert mailer.send(EmailMessage("a@example.com", "a", "t", "h")).status == "sent"
+    blocked = mailer.send(EmailMessage("b@example.com", "b", "t", "h"))
+    assert blocked.error == "daily_limit" and len(session.calls) == 1
+
+
+def test_build_mailer_resend_requires_key_and_defaults_to_free_daily_limit():
+    env = {"ALERTS_MAIL_MODE": "resend", "RESEND_API_KEY": " re_x\n", "ALERTS_MAIL_FROM": "a@example.com",
+           "ALERTS_ALLOW_ALL_RECIPIENTS": "true"}
+    mailer = build_mailer_from_env(env)
+    assert mailer.provider == "resend" and mailer.api_key == "re_x" and mailer.daily_limit == 100
+    assert build_mailer_from_env({**env, "ALERTS_DAILY_SEND_LIMIT": "40"}).daily_limit == 40
+    with pytest.raises(ValueError):
+        build_mailer_from_env({**env, "RESEND_API_KEY": ""})
+    with pytest.raises(ValueError):
+        build_mailer_from_env({**env, "ALERTS_ALLOW_ALL_RECIPIENTS": ""})
+    with pytest.raises(ValueError):
+        build_mailer_from_env({**env, "ALERTS_DAILY_SEND_LIMIT": "cien"})
+
+
+def test_build_mailer_resend_does_not_use_cloudflare_token():
+    env = {"ALERTS_MAIL_MODE": "resend", "CLOUDFLARE_EMAIL_API_TOKEN": "cf", "ALERTS_MAIL_FROM": "a@example.com",
+           "ALERTS_ALLOW_ALL_RECIPIENTS": "true"}
+    with pytest.raises(ValueError):
+        build_mailer_from_env(env)
+
+
+def test_run_alerts_budget_counts_todays_sent_deliveries():
+    subs = [{"id": f"s{i}", "email": f"u{i}@example.com", "unsubscribe_token": "u"} for i in range(3)]
+    repo = FakeRepo([reading(aqi=130)], active={9: subs})
+    repo.deliveries.append({"status": "sent", "kind": "confirmation", "city_id": 9, "subscription_id": "x",
+                            "created_at": (NOW - timedelta(hours=1)).isoformat()})
+    repo.deliveries.append({"status": "sent", "kind": "confirmation", "city_id": 9, "subscription_id": "y",
+                            "created_at": (NOW - timedelta(days=1)).isoformat()})  # ayer no cuenta
+    mailer = resend_mailer(FakeSession(FakeResponse(200, {"id": "abc"})), daily_limit=3)
+    summary = run_alerts(repo, mailer, now=NOW)
+    assert summary["deliveries"] == {"sent": 2}
+    assert summary["quota_exhausted"] is True
+    # Se cortó a la mitad: el cooldown no avanza para que la siguiente corrida complete.
+    assert "last_alert_at" not in repo.states[9]
+
+
+def test_next_run_after_quota_only_sends_to_missing_subscribers():
+    subs = [{"id": f"s{i}", "email": f"u{i}@example.com", "unsubscribe_token": "u"} for i in range(3)]
+    repo = FakeRepo([reading(aqi=130)], active={9: subs})
+    session = FakeSession(FakeResponse(200, {"id": "abc"}))
+    run_alerts(repo, resend_mailer(session, daily_limit=2), now=NOW)
+    later = NOW + timedelta(hours=3)
+    repo.readings = [{**reading(aqi=130), "reading_timestamp": (later - timedelta(minutes=10)).isoformat()}]
+    session2 = FakeSession(FakeResponse(200, {"id": "abc"}))
+    summary = run_alerts(repo, resend_mailer(session2, daily_limit=10), now=later)
+    assert [c["json"]["to"] for c in session2.calls] == [["u2@example.com"]]
+    assert summary["deliveries"] == {"sent": 1}
+    assert repo.states[9]["last_alert_at"] == later.isoformat()
+
+
+def test_confirmations_stop_on_quota_and_stay_pending():
+    pending = [{"id": f"p{i}", "email": f"u{i}@example.com", "city_id": 9, "confirm_token": "c",
+                "unsubscribe_token": "u", "cities": {"name": "Monterrey"},
+                "created_at": NOW.isoformat()} for i in range(3)]
+    repo = FakeRepo([], pending=pending)
+    summary = run_alerts(repo, resend_mailer(FakeSession(FakeResponse(200, {"id": "a"})), daily_limit=1), now=NOW)
+    assert repo.marked == ["p0"]
+    assert summary["confirmations"]["sent"] == 1
+    assert summary["confirmations"]["quota_exhausted"] is True
+    assert len(repo.deliveries) == 1
+
+
+def test_daily_quota_rotates_so_no_subscriber_is_starved():
+    subs = [{"id": f"s{i}", "email": f"u{i}@example.com", "unsubscribe_token": "u"} for i in range(3)]
+    repo = FakeRepo([reading(aqi=130)], active={9: subs})
+    run_alerts(repo, resend_mailer(FakeSession(FakeResponse(200, {"id": "a"})), daily_limit=2), now=NOW)
+    # Al día siguiente (fuera del cooldown), el cupo vuelve a ser 2 y el aire sigue mal.
+    tomorrow = NOW + timedelta(days=1)
+    repo.readings = [{**reading(aqi=130), "reading_timestamp": (tomorrow - timedelta(minutes=10)).isoformat()}]
+    session = FakeSession(FakeResponse(200, {"id": "a"}))
+    run_alerts(repo, resend_mailer(session, daily_limit=2), now=tomorrow)
+    assert session.calls[0]["json"]["to"] == ["u2@example.com"]
