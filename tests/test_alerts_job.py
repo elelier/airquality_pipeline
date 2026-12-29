@@ -153,6 +153,17 @@ def test_confirmation_email_contains_both_links_and_is_marked_sent():
     assert repo.marked == ["p1"]
 
 
+def test_confirmation_email_shows_accents_button_and_escapes_html():
+    sub = {"email": "el@example.com", "confirm_token": "c-tok", "unsubscribe_token": "u-tok"}
+    msg = alerts_job.build_confirmation_email(sub, "San Pedro Garza Garcia", "https://preview.example", 5)
+    # La web cita el inicio del asunto; ver AlertSubscribeCard en monterrey-respira.
+    assert msg.subject == "Confirma tus alertas de calidad del aire · San Pedro Garza García"
+    assert "Confirmar mi correo</a>" in msg.html and "vence 5 días" in msg.html and "vence 5 días" in msg.text
+    assert "Garcia" not in msg.html + msg.text
+    escaped = alerts_job.build_confirmation_email(sub, "<b>X</b>", "https://preview.example")
+    assert "<b>X</b>" not in escaped.html
+
+
 def test_permanent_bounce_leaves_confirmation_queue_but_transient_failure_retries():
     pending = [{"id": "p1", "email": "el@example.com", "city_id": 9, "confirm_token": "c",
                 "unsubscribe_token": "u", "cities": {"name": "Monterrey"}}]
