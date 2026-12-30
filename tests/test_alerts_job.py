@@ -507,3 +507,35 @@ def test_quota_cut_only_holds_cooldown_of_cities_with_missing_people():
     run_alerts(repo, resend_mailer(FakeSession(FakeResponse(200, {"id": "a"})), daily_limit=1), now=NOW)
     assert repo.states[9]["last_alert_at"]
     assert "last_alert_at" not in repo.states[5]
+
+
+def test_pending_pages_keep_all_cities_of_a_person_together():
+    data = [{"id": f"p{i}", "email": f"u{i // 3}@example.com"} for i in range(8)]
+
+    class Query:
+        def __getattr__(self, _):
+            return lambda *args, **kwargs: self
+
+        def range(self, start, end):
+            self.bounds = (start, end)
+            return self
+
+        def execute(self):
+            start, end = self.bounds
+            return type("R", (), {"data": data[start:end + 1]})()
+
+    class Client:
+        def table(self, _):
+            return Query()
+
+    rows = alerts_job.SupabaseAlertsRepository(Client()).get_pending_confirmations(NOW, page_size=4)
+    assert rows == data
+
+
+def test_confirmations_per_run_are_capped_by_person_not_by_city():
+    pending = [{"id": f"p{i}-{c}", "email": f"u{i}@example.com", "city_id": c, "confirm_token": "c",
+                "unsubscribe_token": "u", "cities": {"name": "Monterrey"}} for i in range(101) for c in (5, 9)]
+    repo = FakeRepo([], pending=pending)
+    mailer = RecordingMailer()
+    run_alerts(repo, mailer, now=NOW)
+    assert len(mailer.sent) == 100 and len(repo.marked) == 200

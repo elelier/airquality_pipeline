@@ -31,6 +31,8 @@ MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
 DATA_RETENTION_DAYS = 10
 # Historial de alertas que se mira para repartir el cupo diario entre suscriptores.
 ALERT_HISTORY_DAYS = 7
+# Correos de confirmación por corrida; los demás salen en la siguiente.
+MAX_CONFIRMATIONS_PER_RUN = 100
 
 
 @dataclass(frozen=True)
@@ -279,19 +281,30 @@ class SupabaseAlertsRepository:
     def upsert_city_state(self, row: dict) -> None:
         self.client.table("alert_city_state").upsert(row, on_conflict="city_id").execute()
 
-    def get_pending_confirmations(self, created_after: datetime, only_emails: set[str] | None = None) -> list[dict]:
-        query = (
-            self.client.table("alert_subscriptions")
-            .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
-            .eq("status", "pending")
-            .is_("confirmation_sent_at", "null")
-            .gte("created_at", created_after.isoformat())
-        )
-        if only_emails is not None:
-            # Con lista de prueba, filtra antes del límite para que los correos
-            # omitidos no tapen la cola (los correos se guardan en minúsculas).
-            query = query.in_("email", sorted(only_emails))
-        return query.order("created_at").limit(100).execute().data or []
+    def get_pending_confirmations(
+        self, created_after: datetime, only_emails: set[str] | None = None, page_size: int = 500
+    ) -> list[dict]:
+        """Trae todas las pendientes por páginas, para no partir los municipios de una persona."""
+        rows: list[dict] = []
+        while True:
+            query = (
+                self.client.table("alert_subscriptions")
+                .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
+                .eq("status", "pending")
+                .is_("confirmation_sent_at", "null")
+                .gte("created_at", created_after.isoformat())
+            )
+            if only_emails is not None:
+                # Con lista de prueba, filtra aquí para que los correos omitidos no
+                # tapen la cola (los correos se guardan en minúsculas).
+                query = query.in_("email", sorted(only_emails))
+            page = (
+                query.order("created_at").order("id")
+                .range(len(rows), len(rows) + page_size - 1).execute().data or []
+            )
+            rows.extend(page)
+            if len(page) < page_size:
+                return rows
 
     def mark_confirmation_sent(self, subscription_id: str, now: datetime) -> None:
         self.client.table("alert_subscriptions").update(
@@ -384,7 +397,8 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
     created_after = now - timedelta(days=settings.pending_expiry_days)
     only_emails = mailer.allowlist if mailer.provider != "dry_run" and not mailer.allow_all else None
     pending = repo.get_pending_confirmations(created_after, only_emails)
-    for subs in group_by_email(pending, lambda sub: sub["email"]):
+    people = group_by_email(pending, lambda sub: sub["email"])
+    for subs in people[:MAX_CONFIRMATIONS_PER_RUN]:
         city_names = [(sub.get("cities") or {}).get("name") or "tu ciudad" for sub in subs]
         result = mailer.send(build_confirmation_email(subs, city_names, site_url, settings.pending_expiry_days))
         if result.error in QUOTA_ERRORS:
