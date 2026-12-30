@@ -31,6 +31,8 @@ MISSING_SCHEMA_CODES = {"42P01", "PGRST205", "PGRST202"}
 DATA_RETENTION_DAYS = 10
 # Historial de alertas que se mira para repartir el cupo diario entre suscriptores.
 ALERT_HISTORY_DAYS = 7
+# Correos de confirmación por corrida; los demás salen en la siguiente.
+MAX_CONFIRMATIONS_PER_RUN = 100
 
 
 @dataclass(frozen=True)
@@ -106,14 +108,39 @@ def city_display_name(name: str) -> str:
     return CITY_DISPLAY_NAMES.get(name, name)
 
 
+def join_names(names: list[str]) -> str:
+    """Monterrey · Monterrey y García · Monterrey, García y Guadalupe."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} y {names[-1]}"
+
+
+def short_places(names: list[str]) -> str:
+    """Para el asunto: nombra hasta dos municipios y después solo los cuenta."""
+    return join_names(names) if len(names) <= 2 else f"{len(names)} municipios"
+
+
+def token_url(site_url: str, path: str, subscriptions: list[dict], field: str) -> str:
+    # Un enlace por correo con los tokens de cada municipio, separados por punto.
+    # La página de la web los procesa todos con un solo clic.
+    return f"{site_url}/alertas/{path}?token={'.'.join(sub[field] for sub in subscriptions)}"
+
+
+def group_by_email(items: list, email_of) -> list[list]:
+    groups: dict[str, list] = {}
+    for item in items:
+        groups.setdefault(email_of(item).lower(), []).append(item)
+    return list(groups.values())
+
+
 def build_confirmation_email(
-    subscription: dict, city_name: str, site_url: str, expiry_days: int = AlertSettings.pending_expiry_days
+    subscriptions: list[dict], city_names: list[str], site_url: str,
+    expiry_days: int = AlertSettings.pending_expiry_days,
 ) -> EmailMessage:
-    city = city_display_name(city_name)
-    confirm_url = f"{site_url}/alertas/confirmar?token={subscription['confirm_token']}"
-    unsubscribe_url = f"{site_url}/alertas/baja?token={subscription['unsubscribe_token']}"
-    # La web cita este asunto en el mensaje posterior a suscribirse; si cambia, cambia ambos.
-    subject = f"Confirma tus alertas de calidad del aire · {city}"
+    """Un solo correo para confirmar todos los municipios pendientes de una persona."""
+    names = [city_display_name(name) for name in city_names]
+    city = join_names(names)
+    confirm_url = token_url(site_url, "confirmar", subscriptions, "confirm_token")
+    unsubscribe_url = token_url(site_url, "baja", subscriptions, "unsubscribe_token")
+    subject = f"Confirma tus alertas de calidad del aire · {short_places(names)}"
     text = (
         "MonterreyRespira\n\n"
         f"Confirma tu correo para recibir alertas de {city}\n\n"
@@ -143,9 +170,7 @@ def build_confirmation_email(
 <table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#2f6f62" style="border-radius:999px">
 <a href="{safe_confirm}" style="display:inline-block;padding:14px 28px;{font};font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">Confirmar mi correo</a>
 </td></tr></table>
-<p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. Si el botón no abre, copia esta dirección en tu navegador:<br>
-<a href="{safe_confirm}" style="color:#2f6f62;word-break:break-all">{safe_confirm}</a></p>
-<p style="margin:20px 0 0;padding-top:20px;border-top:1px solid #d5ded6;font-size:14px;color:#64756d">¿No fuiste tú? Ignora este correo: sin tu confirmación no te enviaremos alertas.</p>
+<p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. ¿No fuiste tú? Ignora este correo y no te enviaremos alertas.</p>
 </td></tr>
 <tr><td align="center" style="padding:18px 28px;{font};font-size:12px;line-height:1.5;color:#64756d">Lecturas disponibles de calidad del aire. No es un servicio de emergencias.<br>
 <a href="{safe_unsubscribe}" style="color:#64756d">Cancelar esta solicitud</a></td></tr>
@@ -153,7 +178,7 @@ def build_confirmation_email(
 </td></tr></table>
 </body>
 </html>"""
-    return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
+    return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
 
 
 def build_alert_email(subscription: dict, reading: dict, site_url: str) -> EmailMessage:
@@ -185,6 +210,49 @@ def build_alert_email(subscription: dict, reading: dict, site_url: str) -> Email
     return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
 
 
+def build_grouped_alert_email(items: list[tuple[dict, dict]], site_url: str) -> EmailMessage:
+    """Un solo correo cuando varios municipios de la misma persona superan el umbral."""
+    if len(items) == 1:
+        return build_alert_email(*items[0], site_url)
+
+    items = sorted(items, key=lambda item: -int(item[1]["aqi_us"]))
+    subscriptions = [sub for sub, _ in items]
+    lines = []
+    for _, reading in items:
+        aqi = int(reading["aqi_us"])
+        lines.append((
+            city_display_name(reading["city_name"]), f"AQI {aqi} ({aqi_category(aqi)})",
+            format_local_time(parse_ts(reading["reading_timestamp"])),
+        ))
+    unsubscribe_url = token_url(site_url, "baja", subscriptions, "unsubscribe_token")
+    subject = f"Alerta de calidad del aire en {short_places([name for name, _, _ in lines])}: AQI hasta {items[0][1]['aqi_us']}"
+    advice = (
+        "Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
+        "reduce la actividad intensa al aire libre."
+    )
+    text = (
+        "Lecturas disponibles en tus municipios (hora de Monterrey):\n\n"
+        + "\n".join(f"- {name}: {level}, medida el {when}" for name, level, when in lines)
+        + f"\n\n{advice}\n\n"
+        f"Ver detalle y recomendaciones: {site_url}/\n"
+        "Fuente oficial del estado: https://aire.nl.gob.mx/\n\n"
+        f"Darte de baja de estos municipios: {unsubscribe_url}\n"
+        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias."
+    )
+    rows = "".join(
+        f"<li><strong>{html.escape(name)}: {html.escape(level)}</strong>, medida el {html.escape(when)}</li>"
+        for name, level, when in lines
+    )
+    body = (
+        f"<p>Lecturas disponibles en tus municipios (hora de Monterrey):</p><ul>{rows}</ul><p>{advice}</p>"
+        f'<p><a href="{html.escape(site_url)}/">Ver detalle y recomendaciones</a> · '
+        '<a href="https://aire.nl.gob.mx/">Fuente oficial del estado</a></p>'
+        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja de estos municipios</a> · '
+        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias.</p>"
+    )
+    return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
+
+
 class SupabaseAlertsRepository:
     """Acceso a datos con service_role. Aislado para poder probar con un fake."""
 
@@ -213,19 +281,30 @@ class SupabaseAlertsRepository:
     def upsert_city_state(self, row: dict) -> None:
         self.client.table("alert_city_state").upsert(row, on_conflict="city_id").execute()
 
-    def get_pending_confirmations(self, created_after: datetime, only_emails: set[str] | None = None) -> list[dict]:
-        query = (
-            self.client.table("alert_subscriptions")
-            .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
-            .eq("status", "pending")
-            .is_("confirmation_sent_at", "null")
-            .gte("created_at", created_after.isoformat())
-        )
-        if only_emails is not None:
-            # Con lista de prueba, filtra antes del límite para que los correos
-            # omitidos no tapen la cola (los correos se guardan en minúsculas).
-            query = query.in_("email", sorted(only_emails))
-        return query.order("created_at").limit(100).execute().data or []
+    def get_pending_confirmations(
+        self, created_after: datetime, only_emails: set[str] | None = None, page_size: int = 500
+    ) -> list[dict]:
+        """Trae todas las pendientes por páginas, para no partir los municipios de una persona."""
+        rows: list[dict] = []
+        while True:
+            query = (
+                self.client.table("alert_subscriptions")
+                .select("id,email,city_id,confirm_token,unsubscribe_token,cities(name)")
+                .eq("status", "pending")
+                .is_("confirmation_sent_at", "null")
+                .gte("created_at", created_after.isoformat())
+            )
+            if only_emails is not None:
+                # Con lista de prueba, filtra aquí para que los correos omitidos no
+                # tapen la cola (los correos se guardan en minúsculas).
+                query = query.in_("email", sorted(only_emails))
+            page = (
+                query.order("created_at").order("id")
+                .range(len(rows), len(rows) + page_size - 1).execute().data or []
+            )
+            rows.extend(page)
+            if len(page) < page_size:
+                return rows
 
     def mark_confirmation_sent(self, subscription_id: str, now: datetime) -> None:
         self.client.table("alert_subscriptions").update(
@@ -266,6 +345,7 @@ class SupabaseAlertsRepository:
             self.client.table("alert_deliveries")
             .select("id", count="exact")
             .eq("status", "sent")
+            .eq("shares_email", False)
             .gte("created_at", since.isoformat())
             .limit(1)
             .execute()
@@ -316,9 +396,11 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
     counts = {"sent": 0, "dry_run": 0, "skipped_not_allowlisted": 0, "failed": 0}
     created_after = now - timedelta(days=settings.pending_expiry_days)
     only_emails = mailer.allowlist if mailer.provider != "dry_run" and not mailer.allow_all else None
-    for sub in repo.get_pending_confirmations(created_after, only_emails):
-        city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
-        result = mailer.send(build_confirmation_email(sub, city_name, site_url, settings.pending_expiry_days))
+    pending = repo.get_pending_confirmations(created_after, only_emails)
+    people = group_by_email(pending, lambda sub: sub["email"])
+    for subs in people[:MAX_CONFIRMATIONS_PER_RUN]:
+        city_names = [(sub.get("cities") or {}).get("name") or "tu ciudad" for sub in subs]
+        result = mailer.send(build_confirmation_email(subs, city_names, site_url, settings.pending_expiry_days))
         if result.error in QUOTA_ERRORS:
             # Sin cupo: se queda pendiente y sale en la siguiente corrida.
             counts["quota_exhausted"] = True
@@ -327,64 +409,80 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
         if result.status == "dry_run":
             # En simulación no se marca como enviado: al activar el envío real sí le llega.
             continue
-        repo.insert_delivery({
-            "subscription_id": sub["id"], "city_id": sub["city_id"], "kind": "confirmation",
-            "status": result.status, "provider": result.provider, "error": result.error,
-            "created_at": now.isoformat(),
-        })
-        # Un rebote permanente también sale de la cola: reintentarlo no sirve y
-        # bloquearía a los suscriptores siguientes. Las fallas transitorias se reintentan.
-        if result.status == "sent" or (result.status == "failed" and result.error in PERMANENT_FAILURE_ERRORS):
-            repo.mark_confirmation_sent(sub["id"], now)
+        for index, sub in enumerate(subs):
+            repo.insert_delivery({
+                "subscription_id": sub["id"], "city_id": sub["city_id"], "kind": "confirmation",
+                "status": result.status, "provider": result.provider, "error": result.error,
+                "shares_email": index > 0, "created_at": now.isoformat(),
+            })
+            # Un rebote permanente también sale de la cola: reintentarlo no sirve y
+            # bloquearía a los suscriptores siguientes. Las fallas transitorias se reintentan.
+            if result.status == "sent" or (result.status == "failed" and result.error in PERMANENT_FAILURE_ERRORS):
+                repo.mark_confirmation_sent(sub["id"], now)
     return counts
 
 
 def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: datetime, site_url: str) -> dict:
     summary = {"cities_checked": 0, "cities_alerted": [], "skipped": {}, "deliveries": {}}
     states = repo.get_city_states()
-    for reading in repo.get_latest_readings():
-        city_id = int(reading["city_id"])
-        state = states.get(city_id)
-        summary["cities_checked"] += 1
-        should_alert, reason = evaluate_city(reading, state, settings, now)
+    readings = repo.get_latest_readings()
+    cooldown_start = (now - timedelta(hours=settings.cooldown_hours)).isoformat()
+    alerting: set[int] = set()
+    delivered: set[int] = set()  # ciudades cuya alerta ya recibió alguien
+    cut_by_quota: set[int] = set()  # ciudades con suscriptores que se quedaron sin cupo
+    queue: list[tuple[str, dict, dict]] = []  # (última alerta, suscripción, lectura)
 
+    for reading in readings:
+        city_id = int(reading["city_id"])
+        summary["cities_checked"] += 1
+        should_alert, reason = evaluate_city(reading, states.get(city_id), settings, now)
+        if not should_alert:
+            summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
+            continue
+        alerting.add(city_id)
+        summary["cities_alerted"].append(reading.get("city_name"))
+        last_sent = repo.get_last_alert_times(city_id, now - timedelta(days=ALERT_HISTORY_DAYS))
+        for sub in repo.get_active_subscriptions(city_id):
+            last = last_sent.get(sub["id"], "")
+            if last >= cooldown_start:
+                # Una corrida anterior se quedó sin cupo a la mitad: no se repite
+                # a quien ya recibió esta alerta dentro del cooldown.
+                delivered.add(city_id)
+            else:
+                queue.append((last, sub, reading))
+
+    # Un correo por persona con todos sus municipios. Primero quien lleva más
+    # tiempo sin recibir una alerta (o nunca la recibió), para que el cupo diario
+    # no se gaste siempre en los mismos.
+    groups = group_by_email(queue, lambda item: item[1]["email"])
+    groups.sort(key=lambda group: max(last for last, _, _ in group))
+    for position, group in enumerate(groups):
+        result = mailer.send(build_grouped_alert_email([(sub, reading) for _, sub, reading in group], site_url))
+        if result.error in QUOTA_ERRORS:
+            summary["quota_exhausted"] = True
+            cut_by_quota = {int(reading["city_id"]) for rest in groups[position:] for _, _, reading in rest}
+            break
+        summary["deliveries"][result.status] = summary["deliveries"].get(result.status, 0) + 1
+        for index, (_, sub, reading) in enumerate(group):
+            city_id = int(reading["city_id"])
+            repo.insert_delivery({
+                "subscription_id": sub["id"], "city_id": city_id, "kind": "alert",
+                "reading_timestamp": reading.get("reading_timestamp"), "aqi": reading.get("aqi_us"),
+                "status": result.status, "provider": result.provider, "error": result.error,
+                "shares_email": index > 0, "created_at": now.isoformat(),
+            })
+            if result.status == "sent":
+                delivered.add(city_id)
+
+    for reading in readings:
+        city_id = int(reading["city_id"])
         new_state = {
             "city_id": city_id,
             "last_seen_reading_timestamp": reading.get("reading_timestamp"),
             "last_seen_aqi": reading.get("aqi_us"),
             "updated_at": now.isoformat(),
         }
-
-        if should_alert:
-            summary["cities_alerted"].append(reading.get("city_name"))
-            delivered = 0
-            cut_by_quota = False
-            # Si una corrida anterior se quedó sin cupo a la mitad, no repite a
-            # quien ya recibió esta alerta dentro del cooldown, y manda primero a
-            # quien lleva más tiempo sin recibir una (o nunca la recibió), para
-            # que el cupo diario no se gaste siempre en los mismos.
-            last_sent = repo.get_last_alert_times(city_id, now - timedelta(days=ALERT_HISTORY_DAYS))
-            cooldown_start = (now - timedelta(hours=settings.cooldown_hours)).isoformat()
-            subs = sorted(repo.get_active_subscriptions(city_id), key=lambda sub: last_sent.get(sub["id"], ""))
-            for sub in subs:
-                if last_sent.get(sub["id"], "") >= cooldown_start:
-                    delivered += 1
-                    continue
-                result = mailer.send(build_alert_email(sub, reading, site_url))
-                if result.error in QUOTA_ERRORS:
-                    cut_by_quota = True
-                    summary["quota_exhausted"] = True
-                    break
-                summary["deliveries"][result.status] = summary["deliveries"].get(result.status, 0) + 1
-                repo.insert_delivery({
-                    "subscription_id": sub["id"], "city_id": city_id, "kind": "alert",
-                    "reading_timestamp": reading.get("reading_timestamp"), "aqi": reading.get("aqi_us"),
-                    "status": result.status, "provider": result.provider, "error": result.error,
-                    "created_at": now.isoformat(),
-                })
-                if result.status == "sent":
-                    delivered += 1
-        if should_alert and delivered > 0 and not cut_by_quota:
+        if city_id in alerting and city_id in delivered and city_id not in cut_by_quota:
             # El cooldown solo avanza si alguien recibió la alerta de verdad. En
             # dry_run, con la lista de prueba o si el proveedor falla, la
             # siguiente corrida lo vuelve a intentar. Si se acabó el cupo a la
@@ -394,9 +492,6 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
                 "last_alert_reading_timestamp": reading.get("reading_timestamp"),
                 "last_alert_aqi": reading.get("aqi_us"),
             })
-        elif not should_alert:
-            summary["skipped"][reason] = summary["skipped"].get(reason, 0) + 1
-
         repo.upsert_city_state(new_state)
     return summary
 
