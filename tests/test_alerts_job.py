@@ -61,7 +61,7 @@ class FakeRepo:
         return self.active.get(city_id, [])
 
     def count_sent_since(self, since):
-        return sum(1 for d in self.deliveries if d["status"] == "sent" and d["created_at"] >= since.isoformat())
+        return sum(1 for d in self.deliveries if d["status"] == "sent" and not d.get("shares_email") and d["created_at"] >= since.isoformat())
 
     def get_last_alert_times(self, city_id, since):
         last = {}
@@ -155,12 +155,11 @@ def test_confirmation_email_contains_both_links_and_is_marked_sent():
 
 def test_confirmation_email_shows_accents_button_and_escapes_html():
     sub = {"email": "el@example.com", "confirm_token": "c-tok", "unsubscribe_token": "u-tok"}
-    msg = alerts_job.build_confirmation_email(sub, "San Pedro Garza Garcia", "https://preview.example", 5)
-    # La web cita el inicio del asunto; ver AlertSubscribeCard en monterrey-respira.
+    msg = alerts_job.build_confirmation_email([sub], ["San Pedro Garza Garcia"], "https://preview.example", 5)
     assert msg.subject == "Confirma tus alertas de calidad del aire · San Pedro Garza García"
     assert "Confirmar mi correo</a>" in msg.html and "vence 5 días" in msg.html and "vence 5 días" in msg.text
     assert "Garcia" not in msg.html + msg.text
-    escaped = alerts_job.build_confirmation_email(sub, "<b>X</b>", "https://preview.example")
+    escaped = alerts_job.build_confirmation_email([sub], ["<b>X</b>"], "https://preview.example")
     assert "<b>X</b>" not in escaped.html
 
 
@@ -461,3 +460,50 @@ def test_daily_quota_rotates_so_no_subscriber_is_starved():
     session = FakeSession(FakeResponse(200, {"id": "a"}))
     run_alerts(repo, resend_mailer(session, daily_limit=2), now=tomorrow)
     assert session.calls[0]["json"]["to"] == ["u2@example.com"]
+
+
+# --- Varios municipios por persona ------------------------------------------
+
+def test_one_confirmation_email_covers_all_pending_cities_of_a_person():
+    cities = [(9, "Monterrey"), (12, "San Pedro Garza Garcia"), (5, "Garcia")]
+    pending = [{"id": f"p{i}", "email": "el@example.com", "city_id": i, "confirm_token": f"c{i}",
+                "unsubscribe_token": f"u{i}", "cities": {"name": name}} for i, name in cities]
+    pending.insert(1, {"id": "otra", "email": "otra@example.com", "city_id": 9, "confirm_token": "c-o",
+                       "unsubscribe_token": "u-o", "cities": {"name": "Monterrey"}})
+    repo = FakeRepo([], pending=pending)
+    mailer = RecordingMailer()
+    summary = run_alerts(repo, mailer, now=NOW, site_url="https://preview.example")
+    assert summary["confirmations"]["sent"] == 2
+    msg = mailer.sent[0]
+    assert msg.to == "el@example.com" and msg.subject.endswith("· 3 municipios")
+    assert "confirmar?token=c9.c12.c5" in msg.html and "Monterrey, San Pedro Garza García y García" in msg.html
+    assert "c9" not in mailer.sent[1].text
+    assert sorted(repo.marked) == ["otra", "p12", "p5", "p9"]
+    # El cupo cuenta correos, no municipios.
+    assert repo.count_sent_since(NOW) == 2
+
+
+def test_one_alert_email_covers_all_bad_cities_of_a_person():
+    readings = [reading(aqi=130), reading(aqi=160, city_id=5, name="Garcia"), reading(aqi=60, city_id=7, name="Guadalupe")]
+    subs = {c: [{"id": f"s{c}", "email": "el@example.com", "unsubscribe_token": f"u{c}"}] for c in (9, 5, 7)}
+    repo = FakeRepo(readings, active=subs)
+    mailer = RecordingMailer()
+    summary = run_alerts(repo, mailer, now=NOW)
+    assert summary["deliveries"] == {"sent": 1} and len(mailer.sent) == 1
+    msg = mailer.sent[0]
+    assert msg.subject == "Alerta de calidad del aire en García y Monterrey: AQI hasta 160"
+    assert "baja?token=u5.u9" in msg.text and "Guadalupe" not in msg.text
+    assert {d["subscription_id"] for d in repo.deliveries} == {"s9", "s5"} and repo.count_sent_since(NOW) == 1
+    assert repo.states[9]["last_alert_at"] and repo.states[5]["last_alert_at"]
+    assert "last_alert_at" not in repo.states[7]
+
+
+def test_quota_cut_only_holds_cooldown_of_cities_with_missing_people():
+    readings = [reading(aqi=130), reading(aqi=160, city_id=5, name="Garcia")]
+    subs = {9: [{"id": "a9", "email": "a@example.com", "unsubscribe_token": "u"}],
+            5: [{"id": "a5", "email": "a@example.com", "unsubscribe_token": "u"},
+                {"id": "b5", "email": "b@example.com", "unsubscribe_token": "u"}]}
+    repo = FakeRepo(readings, active=subs)
+    run_alerts(repo, resend_mailer(FakeSession(FakeResponse(200, {"id": "a"})), daily_limit=1), now=NOW)
+    assert repo.states[9]["last_alert_at"]
+    assert "last_alert_at" not in repo.states[5]

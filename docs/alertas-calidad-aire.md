@@ -17,6 +17,14 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 - No se repite la alerta de la misma ciudad durante `cooldown_hours` (12) ni dos veces para la misma lectura.
 - Corre cada vez que corre la ingesta (~3 h). La alerta puede llegar horas después de la medición; el correo lo dice.
 
+## Varios municipios por persona
+
+- La web inscribe todos los municipios elegidos con `subscribe_air_quality_alerts_cities` (`20261230020000`). Hay una fila por municipio.
+- Cada persona recibe **un correo** de confirmación con todos sus pendientes, y **un correo** de alerta con todos sus municipios sobre el umbral.
+- Los enlaces llevan un token por municipio separado por punto (`?token=a.b.c`); la página de la web los procesa con un clic.
+- `alert_deliveries` guarda una fila por municipio. `shares_email=true` marca las que viajaron en el mismo correo que otra y no cuentan para el cupo diario.
+- Orden de publicación: migración, web y después pipeline.
+
 ## Datos
 
 - Cada corrida borra las suscripciones pendientes creadas hace más de 10 días y las bajas de hace más de 10 días, como dice el aviso de privacidad.
