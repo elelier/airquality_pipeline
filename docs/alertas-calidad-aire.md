@@ -19,7 +19,7 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 
 ## Varios municipios por persona
 
-- La web inscribe todos los municipios elegidos con `subscribe_air_quality_alerts_cities` (`20261230020000`). Hay una fila por municipio.
+- La web inscribe todos los municipios elegidos con `subscribe_air_quality_alerts_cities` (`20261230023848`). Hay una fila por municipio.
 - Cada persona recibe **un correo** de confirmación con todos sus pendientes, y **un correo** de alerta con todos sus municipios sobre el umbral.
 - Los enlaces llevan un token por municipio separado por punto (`?token=a.b.c`); la página de la web los procesa con un clic.
 - `alert_deliveries` guarda una fila por municipio. `shares_email=true` marca las que viajaron en el mismo correo que otra y no cuentan para el cupo diario.
