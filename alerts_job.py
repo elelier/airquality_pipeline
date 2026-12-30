@@ -91,29 +91,73 @@ def format_local_time(ts: datetime) -> str:
     return local.strftime("%d/%m/%Y %I:%M %p").lower().replace("am", "a. m.").replace("pm", "p. m.")
 
 
-def build_confirmation_email(subscription: dict, city_name: str, site_url: str) -> EmailMessage:
+# La base guarda los municipios sin acentos porque así los pide el proveedor.
+# Solo cambia cómo se escriben en los correos.
+CITY_DISPLAY_NAMES = {
+    "San Pedro Garza Garcia": "San Pedro Garza García",
+    "San Nicolas de los Garza": "San Nicolás de los Garza",
+    "Garcia": "García",
+    "Ciudad Benito Juarez": "Ciudad Benito Juárez",
+    "Cadereyta Jimenez": "Cadereyta Jiménez",
+}
+
+
+def city_display_name(name: str) -> str:
+    return CITY_DISPLAY_NAMES.get(name, name)
+
+
+def build_confirmation_email(
+    subscription: dict, city_name: str, site_url: str, expiry_days: int = AlertSettings.pending_expiry_days
+) -> EmailMessage:
+    city = city_display_name(city_name)
     confirm_url = f"{site_url}/alertas/confirmar?token={subscription['confirm_token']}"
     unsubscribe_url = f"{site_url}/alertas/baja?token={subscription['unsubscribe_token']}"
-    subject = f"Confirma tus alertas de calidad del aire · {city_name}"
+    # La web cita este asunto en el mensaje posterior a suscribirse; si cambia, cambia ambos.
+    subject = f"Confirma tus alertas de calidad del aire · {city}"
     text = (
-        f"Hola. Pediste recibir alertas cuando el aire en {city_name} empeore.\n\n"
-        f"Para activarlas, confirma aquí: {confirm_url}\n\n"
-        "Si no fuiste tú, ignora este correo y no te volveremos a escribir.\n"
-        f"Darte de baja: {unsubscribe_url}\n\n"
-        "MonterreyRespira · Lecturas disponibles de calidad del aire. No es un servicio de emergencias."
+        "MonterreyRespira\n\n"
+        f"Confirma tu correo para recibir alertas de {city}\n\n"
+        f"Pediste que te avisemos cuando el aire en {city} empeore. Abre este enlace y pulsa «Activar mis alertas»:\n"
+        f"{confirm_url}\n\n"
+        f"El enlace vence {expiry_days} días después de tu solicitud.\n\n"
+        "Si no fuiste tú, ignora este correo: sin tu confirmación no te enviaremos alertas.\n\n"
+        "Lecturas disponibles de calidad del aire. No es un servicio de emergencias.\n"
+        f"Cancelar esta solicitud: {unsubscribe_url}"
     )
-    body = (
-        f"<p>Hola. Pediste recibir alertas cuando el aire en <strong>{html.escape(city_name)}</strong> empeore.</p>"
-        f'<p><a href="{html.escape(confirm_url)}">Confirmar mis alertas</a></p>'
-        "<p>Si no fuiste tú, ignora este correo y no te volveremos a escribir.</p>"
-        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja</a> · '
-        "MonterreyRespira · Lecturas disponibles de calidad del aire. No es un servicio de emergencias.</p>"
-    )
+    # Tablas y estilos en línea: es lo que respetan Gmail y Outlook. Sin imágenes,
+    # porque muchos clientes las bloquean.
+    safe_city, safe_confirm, safe_unsubscribe = (html.escape(v) for v in (city, confirm_url, unsubscribe_url))
+    font = "font-family:Arial,Helvetica,sans-serif"
+    body = f"""<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background-color:#f4f1ea">
+<div style="display:none;max-height:0;overflow:hidden">Falta un paso para que te avisemos cuando el aire en {safe_city} empeore.</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f1ea">
+<tr><td align="center" style="padding:24px 12px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px">
+<tr><td bgcolor="#2f6f62" style="padding:18px 28px;border-radius:16px 16px 0 0;{font};font-size:18px;font-weight:bold;color:#ffffff">MonterreyRespira</td></tr>
+<tr><td bgcolor="#fffdf8" style="padding:28px;border-radius:0 0 16px 16px;{font};font-size:16px;line-height:1.5;color:#1f302c">
+<h1 style="margin:0 0 12px;font-size:24px;line-height:1.25;color:#1f302c">Confirma tu correo para recibir alertas</h1>
+<p style="margin:0 0 24px">Pediste que te avisemos cuando el aire en <strong>{safe_city}</strong> empeore. Confirma tu correo y, en la página que se abre, pulsa «Activar mis alertas».</p>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#2f6f62" style="border-radius:999px">
+<a href="{safe_confirm}" style="display:inline-block;padding:14px 28px;{font};font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">Confirmar mi correo</a>
+</td></tr></table>
+<p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. Si el botón no abre, copia esta dirección en tu navegador:<br>
+<a href="{safe_confirm}" style="color:#2f6f62;word-break:break-all">{safe_confirm}</a></p>
+<p style="margin:20px 0 0;padding-top:20px;border-top:1px solid #d5ded6;font-size:14px;color:#64756d">¿No fuiste tú? Ignora este correo: sin tu confirmación no te enviaremos alertas.</p>
+</td></tr>
+<tr><td align="center" style="padding:18px 28px;{font};font-size:12px;line-height:1.5;color:#64756d">Lecturas disponibles de calidad del aire. No es un servicio de emergencias.<br>
+<a href="{safe_unsubscribe}" style="color:#64756d">Cancelar esta solicitud</a></td></tr>
+</table>
+</td></tr></table>
+</body>
+</html>"""
     return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
 
 
 def build_alert_email(subscription: dict, reading: dict, site_url: str) -> EmailMessage:
-    city = reading["city_name"]
+    city = city_display_name(reading["city_name"])
     aqi = int(reading["aqi_us"])
     category = aqi_category(aqi)
     when = format_local_time(parse_ts(reading["reading_timestamp"]))
@@ -274,7 +318,7 @@ def send_pending_confirmations(repo, mailer: Mailer, settings: AlertSettings, no
     only_emails = mailer.allowlist if mailer.provider != "dry_run" and not mailer.allow_all else None
     for sub in repo.get_pending_confirmations(created_after, only_emails):
         city_name = (sub.get("cities") or {}).get("name") or "tu ciudad"
-        result = mailer.send(build_confirmation_email(sub, city_name, site_url))
+        result = mailer.send(build_confirmation_email(sub, city_name, site_url, settings.pending_expiry_days))
         if result.error in QUOTA_ERRORS:
             # Sin cupo: se queda pendiente y sale en la siguiente corrida.
             counts["quota_exhausted"] = True
