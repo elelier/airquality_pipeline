@@ -17,7 +17,9 @@ import argparse
 import html
 import logging
 import os
+import re
 import sys
+import unicodedata
 from zoneinfo import ZoneInfo
 
 from alert_mailer import PERMANENT_FAILURE_ERRORS, QUOTA_ERRORS, EmailMessage, Mailer, build_mailer_from_env
@@ -88,9 +90,14 @@ def evaluate_city(reading: dict, state: dict | None, settings: AlertSettings, no
     return True, "above_threshold"
 
 
+MONTHS = ("ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic")
+
+
 def format_local_time(ts: datetime) -> str:
+    """Hora de Monterrey: 30 dic, 7:00 p. m. Espacios duros para que no se parta."""
     local = ts.astimezone(MONTERREY_TZ)
-    return local.strftime("%d/%m/%Y %I:%M %p").lower().replace("am", "a. m.").replace("pm", "p. m.")
+    hour = local.strftime("%I:%M").lstrip("0")
+    return f"{local.day} {MONTHS[local.month - 1]}, {hour}\u00a0{'a' if local.hour < 12 else 'p'}.\u00a0m."
 
 
 # La base guarda los municipios sin acentos porque así los pide el proveedor.
@@ -106,6 +113,12 @@ CITY_DISPLAY_NAMES = {
 
 def city_display_name(name: str) -> str:
     return CITY_DISPLAY_NAMES.get(name, name)
+
+
+def city_slug(name: str) -> str:
+    """Igual que slugifyCityName en la web: San Nicolás de los Garza -> san-nicolas-de-los-garza."""
+    plain = unicodedata.normalize("NFD", name).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", plain).strip("-")
 
 
 def join_names(names: list[str]) -> str:
@@ -131,6 +144,82 @@ def group_by_email(items: list, email_of) -> list[list]:
     return list(groups.values())
 
 
+# Colores (fondo, texto) del número de AQI por categoría; los mismos de la web.
+AQI_COLORS = {
+    "Buena": ("#dcfce7", "#166534"),
+    "Moderada": ("#fef3c7", "#92400e"),
+    "Dañina para grupos sensibles": ("#ffedd5", "#9a3412"),
+    "Dañina": ("#fee2e2", "#b91c1c"),
+    "Muy dañina": ("#f3e8ff", "#7e22ce"),
+    "Peligrosa": ("#9f1239", "#ffffff"),
+}
+# Encabezado de la alerta, como la tarjeta principal de la web: del color de la
+# categoría al azul noche. (inicio del degradado, aro del número)
+NIGHT = "#16213f"
+AQI_HERO = {
+    "Buena": ("#166534", "#4ade80"),
+    "Moderada": ("#a34a08", "#fbbf24"),
+    "Dañina para grupos sensibles": ("#c2410c", "#fb923c"),
+    "Dañina": ("#b91c1c", "#f87171"),
+    "Muy dañina": ("#7e22ce", "#c084fc"),
+    "Peligrosa": ("#9f1239", "#fb7185"),
+}
+SENSITIVE_ADVICE = (
+    "Si eres de un grupo sensible (niñez, personas mayores, embarazo, asma o problemas del corazón), "
+    "evita el ejercicio intenso al aire libre."
+)
+FONT = "font-family:Arial,Helvetica,sans-serif"
+
+
+def health_advice(category: str) -> str:
+    """Una recomendación corta según la peor categoría del correo."""
+    return {
+        "Dañina": (
+            "Evita el ejercicio al aire libre. Si eres de un grupo sensible (niñez, personas mayores, embarazo, "
+            "asma o problemas del corazón), quédate en interiores."
+        ),
+        "Muy dañina": "Quédate en interiores y evita toda actividad física al aire libre.",
+        "Peligrosa": "Quédate en interiores y evita toda actividad física al aire libre.",
+    }.get(category, SENSITIVE_ADVICE)
+
+
+def email_button(url: str, label: str) -> str:
+    return f"""<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#2f6f62" style="border-radius:999px">
+<a href="{html.escape(url)}" style="display:inline-block;padding:14px 28px;{FONT};font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">{html.escape(label)}</a>
+</td></tr></table>"""
+
+
+def email_layout(preheader: str, content: str, footer: str, site_url: str, hero: str = "") -> str:
+    """Marco común de los correos, con la identidad de la web. Recibe HTML ya escapado.
+
+    Tablas y estilos en línea: es lo que respetan Gmail y Outlook. La única imagen es
+    el logo (monterrey-respira/public/correo/logo.png); si el cliente la bloquea, el
+    nombre sigue en texto. ``hero`` son filas <tr> que van arriba del contenido.
+    """
+    radius = "0 0 20px 20px" if hero else "20px"
+    return f"""<!doctype html>
+<html lang="es">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+<body style="margin:0;padding:0;background-color:#f4f1ea">
+<div style="display:none;max-height:0;overflow:hidden">{preheader}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f1ea">
+<tr><td align="center" style="padding:20px 12px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px">
+<tr><td style="padding:0 8px 16px">
+<a href="{html.escape(site_url)}/" style="text-decoration:none;color:#1f302c"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="40" style="padding-right:10px"><img src="{html.escape(site_url)}/correo/logo.png" width="40" height="40" alt="" style="display:block;border:0"></td>
+<td style="{FONT};font-size:20px;line-height:1.2;font-weight:900;color:#1f302c">MonterreyRespira<br><span style="font-size:13px;font-weight:normal;color:#64756d">Lecturas disponibles del aire</span></td>
+</tr></table></a></td></tr>
+{hero}<tr><td bgcolor="#fffdf8" style="padding:24px;border:1px solid #d5ded6;border-radius:{radius};{FONT};font-size:16px;line-height:1.5;color:#1f302c">
+{content}
+</td></tr>
+<tr><td align="center" style="padding:16px 24px;{FONT};font-size:12px;line-height:1.6;color:#64756d">{footer}</td></tr>
+</table>
+</td></tr></table>
+</body>
+</html>"""
+
+
 def build_confirmation_email(
     subscriptions: list[dict], city_names: list[str], site_url: str,
     expiry_days: int = AlertSettings.pending_expiry_days,
@@ -151,104 +240,101 @@ def build_confirmation_email(
         "Lecturas disponibles de calidad del aire. No es un servicio de emergencias.\n"
         f"Cancelar esta solicitud: {unsubscribe_url}"
     )
-    # Tablas y estilos en línea: es lo que respetan Gmail y Outlook. Sin imágenes,
-    # porque muchos clientes las bloquean.
-    safe_city, safe_confirm, safe_unsubscribe = (html.escape(v) for v in (city, confirm_url, unsubscribe_url))
-    font = "font-family:Arial,Helvetica,sans-serif"
-    body = f"""<!doctype html>
-<html lang="es">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-<body style="margin:0;padding:0;background-color:#f4f1ea">
-<div style="display:none;max-height:0;overflow:hidden">Falta un paso para que te avisemos cuando el aire en {safe_city} empeore.</div>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f1ea">
-<tr><td align="center" style="padding:24px 12px">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px">
-<tr><td bgcolor="#2f6f62" style="padding:18px 28px;border-radius:16px 16px 0 0;{font};font-size:18px;font-weight:bold;color:#ffffff">MonterreyRespira</td></tr>
-<tr><td bgcolor="#fffdf8" style="padding:28px;border-radius:0 0 16px 16px;{font};font-size:16px;line-height:1.5;color:#1f302c">
-<h1 style="margin:0 0 12px;font-size:24px;line-height:1.25;color:#1f302c">Confirma tu correo para recibir alertas</h1>
+    safe_city, safe_unsubscribe = html.escape(city), html.escape(unsubscribe_url)
+    body = email_layout(
+        f"Falta un paso para que te avisemos cuando el aire en {safe_city} empeore.",
+        f"""<h1 style="margin:0 0 12px;font-size:24px;line-height:1.25;color:#1f302c">Confirma tu correo para recibir alertas</h1>
 <p style="margin:0 0 24px">Pediste que te avisemos cuando el aire en <strong>{safe_city}</strong> empeore. Confirma tu correo y, en la página que se abre, pulsa «Activar mis alertas».</p>
-<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr><td bgcolor="#2f6f62" style="border-radius:999px">
-<a href="{safe_confirm}" style="display:inline-block;padding:14px 28px;{font};font-size:16px;font-weight:bold;color:#ffffff;text-decoration:none">Confirmar mi correo</a>
-</td></tr></table>
-<p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. ¿No fuiste tú? Ignora este correo y no te enviaremos alertas.</p>
-</td></tr>
-<tr><td align="center" style="padding:18px 28px;{font};font-size:12px;line-height:1.5;color:#64756d">Lecturas disponibles de calidad del aire. No es un servicio de emergencias.<br>
-<a href="{safe_unsubscribe}" style="color:#64756d">Cancelar esta solicitud</a></td></tr>
-</table>
-</td></tr></table>
-</body>
-</html>"""
+{email_button(confirm_url, "Confirmar mi correo")}
+<p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. ¿No fuiste tú? Ignora este correo y no te enviaremos alertas.</p>""",
+        f"""Lecturas disponibles de calidad del aire. No es un servicio de emergencias.<br>
+<a href="{safe_unsubscribe}" style="color:#64756d">Cancelar esta solicitud</a>""",
+        site_url,
+    )
     return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
 
 
-def build_alert_email(subscription: dict, reading: dict, site_url: str) -> EmailMessage:
-    city = city_display_name(reading["city_name"])
-    aqi = int(reading["aqi_us"])
-    category = aqi_category(aqi)
-    when = format_local_time(parse_ts(reading["reading_timestamp"]))
-    unsubscribe_url = f"{site_url}/alertas/baja?token={subscription['unsubscribe_token']}"
-    subject = f"Aire {category.lower()} en {city}: AQI {aqi}"
-    text = (
-        f"La lectura disponible para {city} marca AQI {aqi} ({category}), medida el {when} (hora de Monterrey).\n\n"
-        "Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
-        "reduce la actividad intensa al aire libre.\n\n"
-        f"Ver detalle y recomendaciones: {site_url}/\n"
-        "Fuente oficial del estado: https://aire.nl.gob.mx/\n\n"
-        f"Darte de baja en un clic: {unsubscribe_url}\n"
-        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias."
-    )
-    body = (
-        f"<p>La lectura disponible para <strong>{html.escape(city)}</strong> marca "
-        f"<strong>AQI {aqi} ({html.escape(category)})</strong>, medida el {html.escape(when)} (hora de Monterrey).</p>"
-        "<p>Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
-        "reduce la actividad intensa al aire libre.</p>"
-        f'<p><a href="{html.escape(site_url)}/">Ver detalle y recomendaciones</a> · '
-        '<a href="https://aire.nl.gob.mx/">Fuente oficial del estado</a></p>'
-        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja</a> · '
-        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias.</p>"
-    )
-    return EmailMessage(subscription["email"], subject, text, body, unsubscribe_url)
-
-
-def build_grouped_alert_email(items: list[tuple[dict, dict]], site_url: str) -> EmailMessage:
-    """Un solo correo cuando varios municipios de la misma persona superan el umbral."""
-    if len(items) == 1:
-        return build_alert_email(*items[0], site_url)
-
+def build_alert_email(items: list[tuple[dict, dict]], site_url: str) -> EmailMessage:
+    """Un solo correo con los municipios de una persona que superan el umbral, el peor primero."""
     items = sorted(items, key=lambda item: -int(item[1]["aqi_us"]))
     subscriptions = [sub for sub, _ in items]
-    lines = []
-    for _, reading in items:
-        aqi = int(reading["aqi_us"])
-        lines.append((
-            city_display_name(reading["city_name"]), f"AQI {aqi} ({aqi_category(aqi)})",
-            format_local_time(parse_ts(reading["reading_timestamp"])),
-        ))
     unsubscribe_url = token_url(site_url, "baja", subscriptions, "unsubscribe_token")
-    subject = f"Alerta de calidad del aire en {short_places([name for name, _, _ in lines])}: AQI hasta {items[0][1]['aqi_us']}"
-    advice = (
-        "Si perteneces a un grupo sensible (niñas y niños, personas mayores, embarazo, asma o enfermedades del corazón), "
-        "reduce la actividad intensa al aire libre."
-    )
+    single = len(items) == 1
+    # (municipio, AQI, categoría, hora)
+    lines = [
+        (city_display_name(r["city_name"]), int(r["aqi_us"]), aqi_category(int(r["aqi_us"])),
+         format_local_time(parse_ts(r["reading_timestamp"])))
+        for _, r in items
+    ]
+    _, worst_aqi, worst_category, first_time = lines[0]
+    places = short_places([name for name, *_ in lines])
+    # Lo normal es que todos se midan a la misma hora: entonces se dice una sola vez.
+    same_time = len({when for *_, when in lines}) == 1
+    measured = f"Medido el {first_time}" if same_time else "Última medición de cada municipio"
+    advice = health_advice(worst_category)
+    # La web abre directo en el municipio con peor aire (?city=, ver cityRoutingUtils.ts).
+    site_link = f"{site_url}/?city={city_slug(lines[0][0])}"
+    if single:
+        subject = f"Calidad del aire {worst_category.lower()} en {places}: AQI {worst_aqi}"
+    else:
+        subject = f"Alerta de calidad del aire en {places}: AQI hasta {worst_aqi}"
+    title = f"Alerta del aire en {places}"
+
     text = (
-        "Lecturas disponibles en tus municipios (hora de Monterrey):\n\n"
-        + "\n".join(f"- {name}: {level}, medida el {when}" for name, level, when in lines)
-        + f"\n\n{advice}\n\n"
-        f"Ver detalle y recomendaciones: {site_url}/\n"
+        f"{title}\n\n"
+        + "\n".join(
+            f"- {name}: AQI {aqi}, {category.lower()}" + ("" if same_time else f" ({when})")
+            for name, aqi, category, when in lines
+        )
+        + f"\n{measured}\n\n{advice}\n\n"
+        f"Ver el aire ahora: {site_link}\n"
         "Fuente oficial del estado: https://aire.nl.gob.mx/\n\n"
-        f"Darte de baja de estos municipios: {unsubscribe_url}\n"
-        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias."
+        "MonterreyRespira. Las lecturas llegan cada pocas horas; no es un servicio de emergencias.\n"
+        f"Darme de baja: {unsubscribe_url}"
     )
-    rows = "".join(
-        f"<li><strong>{html.escape(name)}: {html.escape(level)}</strong>, medida el {html.escape(when)}</li>"
-        for name, level, when in lines
+
+    safe_title, safe_name = html.escape(title), html.escape(lines[0][0])
+    start, ring = AQI_HERO[worst_category]
+    # Con un solo municipio el título ya lo nombra; junto al número va la categoría.
+    label = f'<strong style="font-size:20px">{worst_category if single else safe_name}</strong><br>'
+    if not single:
+        label += f"{worst_category}<br>"
+    hero = f"""<tr><td bgcolor="{NIGHT}" style="padding:24px;border-radius:20px 20px 0 0;background-color:{NIGHT};background-image:linear-gradient(120deg,{start} 0%,{NIGHT} 85%);{FONT};color:#ffffff">
+<h1 style="margin:0 0 16px;font-size:24px;line-height:1.25;color:#ffffff">{safe_title}</h1>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="98" valign="middle"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="84" height="84" align="center" valign="middle" style="width:84px;height:84px;border:7px solid {ring};border-radius:50%;{FONT};color:#ffffff"><div style="font-size:32px;line-height:34px;font-weight:900">{worst_aqi}</div><div style="font-size:12px;line-height:14px;font-weight:bold">AQI</div></td>
+</tr></table></td>
+<td style="padding-left:16px;{FONT};font-size:16px;line-height:1.4;color:#ffffff">{label}<span style="font-size:14px">Medido el {first_time}</span></td>
+</tr></table></td></tr>
+"""
+
+    rows = []
+    for index, (name, aqi, category, when) in enumerate(lines[1:]):
+        background, color = AQI_COLORS[category]
+        detail = category if same_time else f"{category}<br>Medido el {when}"
+        border = "border-top:1px solid #d5ded6;" if index else ""
+        top = "12px" if index else "0"
+        rows.append(
+            f'<tr><td style="{border}padding:{top} 12px 12px 0;{FONT};font-size:16px;line-height:1.4;color:#1f302c">'
+            f'<strong>{html.escape(name)}</strong><br><span style="font-size:14px;color:#64756d">{detail}</span></td>'
+            f'<td width="84" align="right" style="{border}padding:{top} 0 12px">'
+            f'<table role="presentation" width="84" cellpadding="0" cellspacing="0" border="0"><tr>'
+            f'<td align="center" bgcolor="{background}" style="padding:7px 0;border-radius:999px;{FONT};'
+            f'font-size:15px;line-height:1.25;font-weight:bold;white-space:nowrap;color:{color}">AQI&nbsp;{aqi}</td></tr></table></td></tr>'
+        )
+    others = (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:8px">{"".join(rows)}</table>\n'
+        if rows else ""
     )
-    body = (
-        f"<p>Lecturas disponibles en tus municipios (hora de Monterrey):</p><ul>{rows}</ul><p>{advice}</p>"
-        f'<p><a href="{html.escape(site_url)}/">Ver detalle y recomendaciones</a> · '
-        '<a href="https://aire.nl.gob.mx/">Fuente oficial del estado</a></p>'
-        f'<p style="font-size:12px;color:#666"><a href="{html.escape(unsubscribe_url)}">Darme de baja de estos municipios</a> · '
-        "MonterreyRespira · Las lecturas llegan cada pocas horas; no es un servicio de emergencias.</p>"
+    body = email_layout(
+        html.escape(advice),
+        f"""{others}<p style="margin:0 0 20px">{html.escape(advice)}</p>
+{email_button(site_link, "Ver el aire ahora")}""",
+        f"""Las lecturas llegan cada pocas horas. No es un servicio de emergencias.<br>
+<a href="https://aire.nl.gob.mx/" style="color:#64756d">Fuente oficial del estado</a> &nbsp;&nbsp; <a href="{html.escape(unsubscribe_url)}" style="color:#64756d">Darme de baja</a>""",
+        site_url,
+        hero,
     )
     return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
 
@@ -457,7 +543,7 @@ def check_city_alerts(repo, mailer: Mailer, settings: AlertSettings, now: dateti
     groups = group_by_email(queue, lambda item: item[1]["email"])
     groups.sort(key=lambda group: max(last for last, _, _ in group))
     for position, group in enumerate(groups):
-        result = mailer.send(build_grouped_alert_email([(sub, reading) for _, sub, reading in group], site_url))
+        result = mailer.send(build_alert_email([(sub, reading) for _, sub, reading in group], site_url))
         if result.error in QUOTA_ERRORS:
             summary["quota_exhausted"] = True
             cut_by_quota = {int(reading["city_id"]) for rest in groups[position:] for _, _, reading in rest}

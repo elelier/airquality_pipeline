@@ -539,3 +539,47 @@ def test_confirmations_per_run_are_capped_by_person_not_by_city():
     mailer = RecordingMailer()
     run_alerts(repo, mailer, now=NOW)
     assert len(mailer.sent) == 100 and len(repo.marked) == 200
+
+
+# --- Diseño del correo de alerta ----------------------------------------------
+
+def alert_email(*readings):
+    items = [({"email": "el@example.com", "unsubscribe_token": f"u{r['city_id']}"}, r) for r in readings]
+    return alerts_job.build_alert_email(items, "https://preview.example")
+
+
+def test_alert_email_says_shared_time_once_and_lists_worst_city_first():
+    msg = alert_email(reading(aqi=110), reading(aqi=130, city_id=5, name="Garcia"))
+    for part in (msg.html, msg.text):
+        assert part.count("12 dic, 11:30\u00a0a.\u00a0m.") == 1
+        assert part.index("García: " if part is msg.text else ">García<") < part.index("AQI 110" if part is msg.text else "AQI&nbsp;110")
+    assert "https://preview.example/?city=garcia" in msg.html and "https://preview.example/?city=garcia" in msg.text
+    assert "Ver el aire ahora</a>" in msg.html and "alertas/baja?token=u5.u9" in msg.html
+
+
+def test_alert_email_shows_each_time_when_readings_differ():
+    msg = alert_email(reading(aqi=110), reading(aqi=130, minutes_ago=90, city_id=5, name="Garcia"))
+    for part in (msg.html, msg.text):
+        assert "11:30\u00a0a.\u00a0m." in part and "10:30\u00a0a.\u00a0m." in part
+
+
+def test_single_city_alert_email_subject_and_escaping():
+    assert alert_email(reading(aqi=130)).subject == (
+        "Calidad del aire dañina para grupos sensibles en Monterrey: AQI 130")
+    assert "<b>X</b>" not in alert_email(reading(name="<b>X</b>")).html
+
+
+@pytest.mark.parametrize("aqi,expected", [
+    (130, "evita el ejercicio intenso"), (160, "quédate en interiores"),
+    (250, "evita toda actividad física"), (350, "evita toda actividad física"),
+])
+def test_alert_advice_follows_the_worst_category(aqi, expected):
+    msg = alert_email(reading(aqi=110), reading(aqi=aqi, city_id=5, name="Garcia"))
+    assert expected in msg.html and expected in msg.text
+
+
+def test_emails_carry_the_site_logo_and_name():
+    sub = {"email": "el@example.com", "confirm_token": "c", "unsubscribe_token": "u"}
+    confirmation = alerts_job.build_confirmation_email([sub], ["Monterrey"], "https://preview.example")
+    for msg in (alert_email(reading(aqi=130)), confirmation):
+        assert 'src="https://preview.example/correo/logo.png"' in msg.html and "MonterreyRespira<br>" in msg.html
