@@ -51,6 +51,17 @@ Estado: **código listo, apagado**. La migración no está aplicada y no se env�
 2. Los registros DNS que muestra Resend (DKIM `resend._domainkey`, MX y SPF en `send.<dominio>`) se agregan en la zona `elelier.com` de Cloudflare, con el proxy apagado.
 3. EL crea el secret `RESEND_API_KEY` y cambia las vars `ALERTS_MAIL_MODE=resend` y `ALERTS_MAIL_FROM` al remitente del dominio nuevo. Primero se prueba con la lista; después, con su OK, `ALERTS_ALLOW_ALL_RECIPIENTS=true`.
 
+## Rebotes y quejas de spam (Resend)
+
+Resend suprime solo un correo que rebota (rebote duro) o que se marca como spam, y avisa con el evento `suppression.added`. La Edge Function `supabase/functions/resend-webhook` recibe ese evento, revisa la firma (Svix) y da de baja todas las suscripciones de ese correo (`status = unsubscribed`). A los 10 días se borran, como cualquier baja.
+
+Cómo encenderlo (con OK de EL):
+1. Desplegar la función sin verificación de JWT: `supabase functions deploy resend-webhook --no-verify-jwt`. Resend no manda el JWT de Supabase; la seguridad es la firma.
+2. En Resend → Webhooks, crear uno hacia `https://<proyecto>.supabase.co/functions/v1/resend-webhook` con el evento `suppression.added`.
+3. Guardar el "Signing secret" de ese webhook como secret de Edge Functions en Supabase: `RESEND_WEBHOOK_SECRET`. Sin él, la función responde 500 y Resend reintenta.
+
+Pruebas: `node --experimental-strip-types --test supabase/functions/resend-webhook/handler.test.ts` (también corre dentro de pytest si hay Node 22.6 o más).
+
 ## Rollback
 
 Borrar `ALERTS_JOB_ENABLED`. El bloque de rollback de la migración está en su encabezado.
