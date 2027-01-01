@@ -153,6 +153,17 @@ AQI_COLORS = {
     "Muy dañina": ("#f3e8ff", "#7e22ce"),
     "Peligrosa": ("#9f1239", "#ffffff"),
 }
+# Encabezado de la alerta, como la tarjeta principal de la web: del color de la
+# categoría al azul noche. (inicio del degradado, aro del número)
+NIGHT = "#16213f"
+AQI_HERO = {
+    "Buena": ("#166534", "#4ade80"),
+    "Moderada": ("#a34a08", "#fbbf24"),
+    "Dañina para grupos sensibles": ("#c2410c", "#fb923c"),
+    "Dañina": ("#b91c1c", "#f87171"),
+    "Muy dañina": ("#7e22ce", "#c084fc"),
+    "Peligrosa": ("#9f1239", "#fb7185"),
+}
 SENSITIVE_ADVICE = (
     "Si eres de un grupo sensible (niñez, personas mayores, embarazo, asma o problemas del corazón), "
     "evita el ejercicio intenso al aire libre."
@@ -178,25 +189,31 @@ def email_button(url: str, label: str) -> str:
 </td></tr></table>"""
 
 
-def email_layout(preheader: str, content: str, footer: str) -> str:
-    """Marco común de los correos. Recibe HTML ya escapado.
+def email_layout(preheader: str, content: str, footer: str, site_url: str, hero: str = "") -> str:
+    """Marco común de los correos, con la identidad de la web. Recibe HTML ya escapado.
 
-    Tablas y estilos en línea: es lo que respetan Gmail y Outlook. Sin imágenes,
-    porque muchos clientes las bloquean.
+    Tablas y estilos en línea: es lo que respetan Gmail y Outlook. La única imagen es
+    el logo (monterrey-respira/public/correo/logo.png); si el cliente la bloquea, el
+    nombre sigue en texto. ``hero`` son filas <tr> que van arriba del contenido.
     """
+    radius = "0 0 20px 20px" if hero else "20px"
     return f"""<!doctype html>
 <html lang="es">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
 <body style="margin:0;padding:0;background-color:#f4f1ea">
 <div style="display:none;max-height:0;overflow:hidden">{preheader}</div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f4f1ea">
-<tr><td align="center" style="padding:24px 12px">
+<tr><td align="center" style="padding:20px 12px">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="max-width:560px">
-<tr><td bgcolor="#2f6f62" style="padding:18px 28px;border-radius:16px 16px 0 0;{FONT};font-size:18px;font-weight:bold;color:#ffffff">MonterreyRespira</td></tr>
-<tr><td bgcolor="#fffdf8" style="padding:28px;border-radius:0 0 16px 16px;{FONT};font-size:16px;line-height:1.5;color:#1f302c">
+<tr><td style="padding:0 8px 16px">
+<a href="{html.escape(site_url)}/" style="text-decoration:none;color:#1f302c"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="40" style="padding-right:10px"><img src="{html.escape(site_url)}/correo/logo.png" width="40" height="40" alt="" style="display:block;border:0"></td>
+<td style="{FONT};font-size:20px;line-height:1.2;font-weight:900;color:#1f302c">MonterreyRespira<br><span style="font-size:13px;font-weight:normal;color:#64756d">Lecturas disponibles del aire</span></td>
+</tr></table></a></td></tr>
+{hero}<tr><td bgcolor="#fffdf8" style="padding:24px;border:1px solid #d5ded6;border-radius:{radius};{FONT};font-size:16px;line-height:1.5;color:#1f302c">
 {content}
 </td></tr>
-<tr><td align="center" style="padding:18px 28px;{FONT};font-size:12px;line-height:1.5;color:#64756d">{footer}</td></tr>
+<tr><td align="center" style="padding:16px 24px;{FONT};font-size:12px;line-height:1.6;color:#64756d">{footer}</td></tr>
 </table>
 </td></tr></table>
 </body>
@@ -232,6 +249,7 @@ def build_confirmation_email(
 <p style="margin:24px 0 0;font-size:14px;color:#64756d">El enlace vence {expiry_days} días después de tu solicitud. ¿No fuiste tú? Ignora este correo y no te enviaremos alertas.</p>""",
         f"""Lecturas disponibles de calidad del aire. No es un servicio de emergencias.<br>
 <a href="{safe_unsubscribe}" style="color:#64756d">Cancelar esta solicitud</a>""",
+        site_url,
     )
     return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
 
@@ -275,33 +293,48 @@ def build_alert_email(items: list[tuple[dict, dict]], site_url: str) -> EmailMes
         f"Darme de baja: {unsubscribe_url}"
     )
 
+    safe_title, safe_name = html.escape(title), html.escape(lines[0][0])
+    start, ring = AQI_HERO[worst_category]
+    # Con un solo municipio el título ya lo nombra; junto al número va la categoría.
+    label = f'<strong style="font-size:20px">{worst_category if single else safe_name}</strong><br>'
+    if not single:
+        label += f"{worst_category}<br>"
+    hero = f"""<tr><td bgcolor="{NIGHT}" style="padding:24px;border-radius:20px 20px 0 0;background-color:{NIGHT};background-image:linear-gradient(120deg,{start} 0%,{NIGHT} 85%);{FONT};color:#ffffff">
+<h1 style="margin:0 0 16px;font-size:24px;line-height:1.25;color:#ffffff">{safe_title}</h1>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="98" valign="middle"><table role="presentation" cellpadding="0" cellspacing="0" border="0"><tr>
+<td width="84" height="84" align="center" valign="middle" style="width:84px;height:84px;border:7px solid {ring};border-radius:50%;{FONT};color:#ffffff"><div style="font-size:32px;line-height:34px;font-weight:900">{worst_aqi}</div><div style="font-size:12px;line-height:14px;font-weight:bold">AQI</div></td>
+</tr></table></td>
+<td style="padding-left:16px;{FONT};font-size:16px;line-height:1.4;color:#ffffff">{label}<span style="font-size:14px">Medido el {first_time}</span></td>
+</tr></table></td></tr>
+"""
+
     rows = []
-    for index, (name, aqi, category, when) in enumerate(lines):
+    for index, (name, aqi, category, when) in enumerate(lines[1:]):
         background, color = AQI_COLORS[category]
-        # Con un solo municipio el título ya lo nombra; la fila muestra la categoría.
-        heading, detail = (category, "") if single else (name, category)
-        if not same_time:
-            detail += f"<br>{when}"
-        detail_html = f'<br><span style="font-size:14px;color:#64756d">{detail}</span>' if detail else ""
-        border = "border-top:1px solid #dfe5dc;" if index else ""
+        detail = category if same_time else f"{category}<br>Medido el {when}"
+        border = "border-top:1px solid #d5ded6;" if index else ""
+        top = "12px" if index else "0"
         rows.append(
-            f'<tr><td style="{border}padding:12px 12px 12px 0;{FONT};font-size:16px;line-height:1.4;color:#1f302c">'
-            f"<strong>{html.escape(heading)}</strong>{detail_html}</td>"
-            f'<td width="84" align="right" style="{border}padding:12px 0">'
+            f'<tr><td style="{border}padding:{top} 12px 12px 0;{FONT};font-size:16px;line-height:1.4;color:#1f302c">'
+            f'<strong>{html.escape(name)}</strong><br><span style="font-size:14px;color:#64756d">{detail}</span></td>'
+            f'<td width="84" align="right" style="{border}padding:{top} 0 12px">'
             f'<table role="presentation" width="84" cellpadding="0" cellspacing="0" border="0"><tr>'
-            f'<td align="center" bgcolor="{background}" style="padding:8px 0;border-radius:10px;{FONT};'
-            f'font-size:16px;line-height:1.25;font-weight:bold;white-space:nowrap;color:{color}">AQI&nbsp;{aqi}</td></tr></table></td></tr>'
+            f'<td align="center" bgcolor="{background}" style="padding:7px 0;border-radius:999px;{FONT};'
+            f'font-size:15px;line-height:1.25;font-weight:bold;white-space:nowrap;color:{color}">AQI&nbsp;{aqi}</td></tr></table></td></tr>'
         )
-    safe_title = html.escape(title)
+    others = (
+        f'<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:8px">{"".join(rows)}</table>\n'
+        if rows else ""
+    )
     body = email_layout(
         html.escape(advice),
-        f"""<h1 style="margin:0 0 4px;font-size:24px;line-height:1.25;color:#1f302c">{safe_title}</h1>
-<p style="margin:0 0 12px;font-size:14px;color:#64756d">{measured}</p>
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">{"".join(rows)}</table>
-<p style="margin:12px 0 24px">{html.escape(advice)}</p>
+        f"""{others}<p style="margin:0 0 20px">{html.escape(advice)}</p>
 {email_button(site_link, "Ver el aire ahora")}""",
         f"""Las lecturas llegan cada pocas horas. No es un servicio de emergencias.<br>
 <a href="https://aire.nl.gob.mx/" style="color:#64756d">Fuente oficial del estado</a> &nbsp;&nbsp; <a href="{html.escape(unsubscribe_url)}" style="color:#64756d">Darme de baja</a>""",
+        site_url,
+        hero,
     )
     return EmailMessage(subscriptions[0]["email"], subject, text, body, unsubscribe_url)
 

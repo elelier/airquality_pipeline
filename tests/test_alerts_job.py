@@ -576,3 +576,10 @@ def test_single_city_alert_email_subject_and_escaping():
 def test_alert_advice_follows_the_worst_category(aqi, expected):
     msg = alert_email(reading(aqi=110), reading(aqi=aqi, city_id=5, name="Garcia"))
     assert expected in msg.html and expected in msg.text
+
+
+def test_emails_carry_the_site_logo_and_name():
+    sub = {"email": "el@example.com", "confirm_token": "c", "unsubscribe_token": "u"}
+    confirmation = alerts_job.build_confirmation_email([sub], ["Monterrey"], "https://preview.example")
+    for msg in (alert_email(reading(aqi=130)), confirmation):
+        assert 'src="https://preview.example/correo/logo.png"' in msg.html and "MonterreyRespira<br>" in msg.html
